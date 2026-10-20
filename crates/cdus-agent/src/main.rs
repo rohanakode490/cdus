@@ -260,10 +260,10 @@ fn main() {
     thread::spawn(move || {
         pm_clone.start_listener();
     });
-    // let pm_reconnect = Arc::clone(&pm);
-    // thread::spawn(move || {
-    //     pm_reconnect.start_auto_reconnect_loop();
-    // });
+    let pm_reconnect = Arc::clone(&pm);
+    thread::spawn(move || {
+        pm_reconnect.start_auto_reconnect_loop();
+    });
 
     info!("CDUS Agent starting on port {}...", cli.port);
 
@@ -1152,6 +1152,7 @@ fn main() {
                                             }
                                         }
                                         IpcMessage::DisconnectDevice { node_id } => {
+                                            pm_clone.mark_manually_disconnected(&node_id);
                                             if !sync_manager_ipc
                                                 .send_to_peer(&node_id, SyncMessage::Disconnect)
                                             {

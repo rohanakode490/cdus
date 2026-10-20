@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 
@@ -45,6 +47,8 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
     private val FILE_NOTIFICATION_ID = 2
     private lateinit var clipboardManager: ClipboardManager
     private var lastClipboardContent: String? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     
     private val clipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
         checkSystemClipboard()
@@ -54,6 +58,36 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
         super.onCreate()
         isRunning = true
         createNotificationChannels()
+
+        try {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "cdus:sync_wake_lock")?.apply {
+                setReferenceCounted(false)
+                acquire(12 * 60 * 60 * 1000L) // 12-hour maximum safety limit
+            }
+        } catch (e: Exception) {
+            Logger.e("Failed to acquire WakeLock: ${e.message}")
+        }
+
+        try {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifiLock = wifiManager?.createWifiLock(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                },
+                "cdus:sync_wifi_lock"
+            )?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Logger.e("Failed to acquire WifiLock: ${e.message}")
+        }
+
+        CoreInitializer.acquireMulticastLock(this)
+
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipChangedListener)
         setClipboardListener(this)
@@ -602,6 +636,26 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
         super.onDestroy()
         isRunning = false
         clipboardManager.removePrimaryClipChangedListener(clipChangedListener)
+
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (e: Exception) {
+            Logger.e("Failed to release WakeLock: ${e.message}")
+        }
+        wakeLock = null
+
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (e: Exception) {
+            Logger.e("Failed to release WifiLock: ${e.message}")
+        }
+        wifiLock = null
+
+        CoreInitializer.releaseMulticastLock()
         CoreInitializer.cleanup()
         Logger.i("SyncService destroyed")
     }

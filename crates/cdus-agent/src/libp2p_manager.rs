@@ -489,6 +489,7 @@ impl Libp2pManager {
                                                                 source: propagation_source.to_string(),
                                                             });
                                                         }
+                                                        SyncMessage::Ping | SyncMessage::Pong => {}
                                                     }
                                                 }
                                             }

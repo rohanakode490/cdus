@@ -138,6 +138,7 @@ pub struct PairingManager {
     pending_turn_sessions: Mutex<HashMap<String, TurnConnection>>,
     active_oob_secret: Arc<Mutex<Option<String>>>,
     target_oob_secret: Arc<Mutex<Option<(String, String)>>>, // (node_id, secret)
+    manually_disconnected: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl PairingManager {
@@ -168,7 +169,22 @@ impl PairingManager {
             pending_turn_sessions: Mutex::new(HashMap::new()),
             active_oob_secret: Arc::new(Mutex::new(None)),
             target_oob_secret: Arc::new(Mutex::new(None)),
+            manually_disconnected: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
+    }
+
+    pub fn mark_manually_disconnected(&self, node_id: &str) {
+        self.manually_disconnected
+            .lock()
+            .insert(node_id.to_string());
+    }
+
+    pub fn clear_manual_disconnect(&self, node_id: &str) {
+        self.manually_disconnected.lock().remove(node_id);
+    }
+
+    pub fn is_manually_disconnected(&self, node_id: &str) -> bool {
+        self.manually_disconnected.lock().contains(node_id)
     }
 
     pub fn node_id(&self) -> &str {
@@ -952,6 +968,7 @@ impl PairingManager {
     }
 
     pub fn reconnect_known_device(&self, target_uuid: String) {
+        self.clear_manual_disconnect(&target_uuid);
         if self.store.is_device_revoked(&self.node_id).unwrap_or(false)
             || self.store.is_device_revoked(&target_uuid).unwrap_or(false)
         {
@@ -1075,6 +1092,9 @@ impl PairingManager {
             };
 
             for device in paired_devices {
+                if self.is_manually_disconnected(&device.node_id) {
+                    continue;
+                }
                 let is_connected = self.sync_manager.is_connected(&device.node_id);
                 if !is_connected {
                     let should_retry = match last_attempts.get(&device.node_id) {
@@ -1321,15 +1341,16 @@ impl PairingManager {
         target_addr: SocketAddr,
         target_node_id: Option<String>,
     ) -> bool {
-        if self.store.is_device_revoked(&self.node_id).unwrap_or(false) {
-            warn!("Cannot initiate pairing: local device is revoked/locked out");
-            return false;
-        }
         if let Some(ref tid) = target_node_id {
+            self.clear_manual_disconnect(tid);
             if self.store.is_device_revoked(tid).unwrap_or(false) {
                 warn!("Cannot initiate pairing: target device {} is revoked", tid);
                 return false;
             }
+        }
+        if self.store.is_device_revoked(&self.node_id).unwrap_or(false) {
+            warn!("Cannot initiate pairing: local device is revoked/locked out");
+            return false;
         }
 
         let stream = match TcpStream::connect_timeout(&target_addr, Duration::from_secs(5)) {
@@ -1463,9 +1484,15 @@ fn run_turn_sync_session(
         }
     }
 
+    let mut last_turn_ping = Instant::now();
+    let mut last_turn_activity = Instant::now();
+    let turn_ping_interval = Duration::from_secs(15);
+    let turn_peer_timeout = Duration::from_secs(60);
+
     loop {
         // 1. Check for incoming messages from peer via TURN
         if let Ok(data) = conn.rx.try_recv() {
+            last_turn_activity = Instant::now();
             let mut out = vec![0u8; data.len()];
             match transport.read_message(&data, &mut out) {
                 Ok(n) => {
@@ -1556,6 +1583,18 @@ fn run_turn_sync_session(
                                     source: node_id.clone(),
                                 });
                             }
+                            SyncMessage::Ping => {
+                                let pong = SyncMessage::Pong;
+                                if let Ok(data) = pong.to_vec() {
+                                    let mut out = vec![0u8; data.len() + 100];
+                                    if let Ok(n) = transport.write_message(&data, &mut out) {
+                                        let _ = conn.tx.send(out[..n].to_vec());
+                                    }
+                                }
+                            }
+                            SyncMessage::Pong => {
+                                // Inactivity timestamp refreshed above
+                            }
                         }
                     }
                 }
@@ -1600,6 +1639,33 @@ fn run_turn_sync_session(
                 break;
             }
             Err(flume::TryRecvError::Empty) => {}
+        }
+
+        // 3. Periodic heartbeat ping over TURN to keep NAT pinholes open and detect dead sessions
+        if last_turn_ping.elapsed() >= turn_ping_interval {
+            last_turn_ping = Instant::now();
+            let ping = SyncMessage::Ping;
+            if let Ok(data) = ping.to_vec() {
+                let mut out = vec![0u8; data.len() + 100];
+                if let Ok(n) = transport.write_message(&data, &mut out) {
+                    if let Err(e) = conn.tx.send(out[..n].to_vec()) {
+                        info!(
+                            "Failed to send TURN ping to {}: {}, closing session",
+                            label, e
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4. Inactivity watchdog for TURN
+        if last_turn_activity.elapsed() >= turn_peer_timeout {
+            info!(
+                "Peer {} heartbeat timed out via TURN after {:?}, closing session",
+                label, turn_peer_timeout
+            );
+            break;
         }
 
         thread::sleep(Duration::from_millis(100));
@@ -2584,7 +2650,7 @@ fn run_sync_session(
     let mut last_ping = Instant::now();
     let mut last_activity = Instant::now();
     let ping_interval = Duration::from_secs(10);
-    let peer_timeout = Duration::from_secs(25);
+    let peer_timeout = Duration::from_secs(60);
 
     loop {
         // 1. Check for incoming messages from peer
@@ -2673,6 +2739,15 @@ fn run_sync_session(
                                     doc_id,
                                     source: node_id.clone(),
                                 });
+                            }
+                            SyncMessage::Ping => {
+                                let pong = SyncMessage::Pong;
+                                if let Ok(data) = pong.to_vec() {
+                                    let _ = write_ws_framed(&mut ws, &mut transport, &data);
+                                }
+                            }
+                            SyncMessage::Pong => {
+                                // Inactivity timestamp refreshed above
                             }
                         }
                     }

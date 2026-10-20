@@ -421,10 +421,10 @@ pub fn init_core(data_dir: String, device_name: String) -> String {
                     std::thread::spawn(move || {
                         pm_clone.start_listener();
                     });
-                    // let pm_reconnect = Arc::clone(&pm);
-                    // std::thread::spawn(move || {
-                    //     pm_reconnect.start_auto_reconnect_loop();
-                    // });
+                    let pm_reconnect = Arc::clone(&pm);
+                    std::thread::spawn(move || {
+                        pm_reconnect.start_auto_reconnect_loop();
+                    });
 
                     *PAIRING_MANAGER.lock().unwrap() = Some(pm);
 
@@ -964,6 +964,7 @@ pub fn clear_clipboard_history() {
 #[uniffi::export]
 pub fn disconnect_device(node_id: String) {
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
+        pm.mark_manually_disconnected(&node_id);
         if !pm
             .sync_manager
             .send_to_peer(&node_id, SyncMessage::Disconnect)

@@ -501,6 +501,8 @@ pub enum SyncMessage {
     NoteDelete {
         doc_id: String,
     },
+    Ping,
+    Pong,
 }
 
 impl SyncMessage {
@@ -567,5 +569,18 @@ mod tests {
         let bytes = msg.to_vec().unwrap();
         let decoded = SyncMessage::from_slice(&bytes).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn test_ping_pong_sync_message_roundtrip() {
+        let ping = SyncMessage::Ping;
+        let bytes = ping.to_vec().unwrap();
+        let decoded = SyncMessage::from_slice(&bytes).unwrap();
+        assert_eq!(ping, decoded);
+
+        let pong = SyncMessage::Pong;
+        let bytes = pong.to_vec().unwrap();
+        let decoded = SyncMessage::from_slice(&bytes).unwrap();
+        assert_eq!(pong, decoded);
     }
 }
