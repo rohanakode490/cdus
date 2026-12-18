@@ -14,6 +14,8 @@ type Store interface {
 	// Revocation
 	RevokeDevice(ctx context.Context, uuid string) error
 	IsDeviceRevoked(ctx context.Context, uuid string) (bool, error)
+	ApproveRevokers(ctx context.Context, uuid string, revokers []string) error
+	CanRevoke(ctx context.Context, target string, requester string) (bool, error)
 
 	// Close closes the underlying storage.
 	Close() error

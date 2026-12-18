@@ -1,18 +1,23 @@
+use crate::store::Store;
 use anyhow::Result;
 use base64::{engine::general_purpose, Engine as _};
 use cdus_common::IpcMessage;
+use ed25519_dalek::{Signer, SigningKey};
 use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-use tungstenite::{connect, stream::MaybeTlsStream, Message};
+use tungstenite::{client::IntoClientRequest, connect, stream::MaybeTlsStream, Message};
 use ureq;
 
 #[derive(Serialize)]
 struct RegisterRequest {
     uuid: String,
     public_key: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    revokers: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -47,6 +52,7 @@ pub struct RelayManager {
     relay_url: String,
     tx: Sender<IpcMessage>,
     outgoing_tx: Sender<SignalMessage>,
+    identity: Option<(SigningKey, Arc<Store>)>,
 }
 
 impl RelayManager {
@@ -62,9 +68,63 @@ impl RelayManager {
                 relay_url,
                 tx,
                 outgoing_tx,
+                identity: None,
             },
             outgoing_rx,
         )
+    }
+
+    /// Signs requests with the device key and reports paired devices to the
+    /// relay. A real relay rejects everything without this.
+    pub fn with_identity(mut self, private_key: &[u8], store: Arc<Store>) -> Self {
+        match private_key.try_into() {
+            Ok(seed) => self.identity = Some((SigningKey::from_bytes(&seed), store)),
+            Err(_) => error!("Relay: device key is not 32 bytes, requests will be rejected"),
+        }
+        self
+    }
+
+    /// Headers proving this request comes from the owner of `node_id`.
+    fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> Vec<(&'static str, String)> {
+        let Some((key, _)) = &self.identity else {
+            return Vec::new();
+        };
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut message = format!("{method}\n{path}\n{time}\n").into_bytes();
+        message.extend_from_slice(body);
+        vec![
+            ("X-CDUS-Device", self.node_id.clone()),
+            ("X-CDUS-Time", time.to_string()),
+            (
+                "X-CDUS-Signature",
+                general_purpose::STANDARD.encode(key.sign(&message).to_bytes()),
+            ),
+        ]
+    }
+
+    /// Paired devices, which the relay will let revoke this one.
+    fn revokers(&self) -> Vec<String> {
+        let Some((_, store)) = &self.identity else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = store
+            .get_paired_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.node_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn signed(&self, mut request: ureq::Request, path: &str, body: &[u8]) -> ureq::Request {
+        for (name, value) in self.auth_headers(request.method().to_string().as_str(), path, body) {
+            request = request.set(name, &value);
+        }
+        request
     }
 
     pub fn relay_url(&self) -> &str {
@@ -83,7 +143,7 @@ impl RelayManager {
             .timeout(Duration::from_secs(5))
             .build();
 
-        let resp = match agent.get(&url).call() {
+        let resp = match self.signed(agent.get(&url), "/v1/turn", b"").call() {
             Ok(r) => r,
             Err(ureq::Error::Status(403, _)) => {
                 error!("Relay rejected TURN credentials: Device is REVOKED (403 Forbidden)");
@@ -128,13 +188,19 @@ impl RelayManager {
         let req = RegisterRequest {
             uuid: self.node_id.clone(),
             public_key: self.node_id.clone(),
+            revokers: self.revokers(),
         };
+        let body = serde_json::to_vec(&req)?;
 
         info!("Registering device with relay at {}...", url);
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
-        let resp = match agent.post(&url).send_json(&req) {
+        let request = agent.post(&url).set("Content-Type", "application/json");
+        let resp = match self
+            .signed(request, "/v1/register", &body)
+            .send_bytes(&body)
+        {
             Ok(r) => r,
             Err(ureq::Error::Status(403, _)) => {
                 error!("Relay rejected registration: Device is REVOKED (403 Forbidden)");
@@ -167,7 +233,11 @@ impl RelayManager {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
             .build();
-        let resp = agent.post(&url).send_json(&req)?;
+        let body = serde_json::to_vec(&req)?;
+        let request = agent.post(&url).set("Content-Type", "application/json");
+        let resp = self
+            .signed(request, "/v1/revoke", &body)
+            .send_bytes(&body)?;
 
         if resp.status() == 200 {
             info!("Device {} revoked successfully.", uuid);
@@ -200,12 +270,23 @@ impl RelayManager {
         thread::spawn(move || {
             loop {
                 // Ensure device registration is refreshed/retried before or with signaling connection
+                let mut reported = manager.revokers();
                 if let Err(e) = manager.register() {
                     debug!("Relay: Registration retry probe: {}", e);
+                    reported.clear();
                 }
 
                 info!("Relay: Attempting connection to {}...", ws_url);
-                match connect(&ws_url) {
+                // Signed afresh each time: the signature carries the current time.
+                let request = ws_url.as_str().into_client_request().map(|mut request| {
+                    for (name, value) in manager.auth_headers("GET", "/v1/signaling", b"") {
+                        if let Ok(value) = value.parse() {
+                            request.headers_mut().insert(name, value);
+                        }
+                    }
+                    request
+                });
+                match request.and_then(connect) {
                     Ok((mut socket, _response)) => {
                         info!("Relay: Connected successfully.");
                         let _ = tx.send(IpcMessage::RelayStatus {
@@ -297,6 +378,11 @@ impl RelayManager {
                             // 2. Periodic client heartbeat ping to keep connection alive and detect dead sockets
                             if last_ping.elapsed() >= Duration::from_secs(30) {
                                 last_ping = Instant::now();
+                                // A new pairing must reach the relay before the device is lost.
+                                let paired = manager.revokers();
+                                if paired != reported && manager.register().is_ok() {
+                                    reported = paired;
+                                }
                                 if let Err(e) = socket.send(Message::Ping(vec![])) {
                                     let err_msg = format!("Ping failed: {}", e);
                                     error!("Relay: {}", err_msg);
@@ -365,6 +451,7 @@ mod tests {
             relay_url: server.base_url(),
             tx,
             outgoing_tx: flume::unbounded().0,
+            identity: None,
         };
 
         let mock = server.mock(|when, then| {
@@ -417,6 +504,7 @@ mod tests {
             relay_url: server.base_url(),
             tx,
             outgoing_tx: flume::unbounded().0,
+            identity: None,
         };
 
         let mock = server.mock(|when, then| {
@@ -439,6 +527,7 @@ mod tests {
             relay_url: server.base_url(),
             tx,
             outgoing_tx: flume::unbounded().0,
+            identity: None,
         };
 
         let mock = server.mock(|when, then| {
@@ -453,5 +542,39 @@ mod tests {
 
         assert!(relay.register().is_ok());
         mock.assert();
+    }
+
+    #[test]
+    fn test_register_is_signed_and_lists_paired_devices() {
+        use ed25519_dalek::{Signature, Verifier};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::init(dir.path()).unwrap());
+        store.add_paired_device("friend", "Friend", None).unwrap();
+        let (node_id, key) = store.get_or_create_identity(dir.path()).unwrap();
+        let relay = RelayManager::new(node_id, "http://localhost".into(), flume::unbounded().0)
+            .0
+            .with_identity(&key, store);
+
+        let body = br#"{"a":1}"#;
+        let headers: std::collections::HashMap<_, _> = relay
+            .auth_headers("POST", "/v1/register", body)
+            .into_iter()
+            .collect();
+        let message = format!(
+            "POST\n/v1/register\n{}\n{}",
+            headers["X-CDUS-Time"], r#"{"a":1}"#
+        );
+        let signature = general_purpose::STANDARD
+            .decode(&headers["X-CDUS-Signature"])
+            .unwrap();
+        SigningKey::from_bytes(&key.try_into().unwrap())
+            .verifying_key()
+            .verify(
+                message.as_bytes(),
+                &Signature::from_slice(&signature).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(headers["X-CDUS-Device"], relay.node_id());
+        assert_eq!(relay.revokers(), vec!["friend".to_string()]);
     }
 }

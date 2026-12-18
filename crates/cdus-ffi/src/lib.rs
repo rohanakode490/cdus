@@ -360,7 +360,7 @@ pub fn init_core(data_dir: String, device_name: String) -> String {
                         relay_url,
                         tx.clone(),
                     );
-                    let relay = Arc::new(relay);
+                    let relay = Arc::new(relay.with_identity(&private_key, Arc::clone(&store)));
                     *RELAY_MANAGER.lock().unwrap() = Some(Arc::clone(&relay));
 
                     // Auto-start relay signaling loop

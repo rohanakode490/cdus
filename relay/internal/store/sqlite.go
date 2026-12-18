@@ -52,6 +52,11 @@ func (s *SQLiteStore) init() error {
 		uuid TEXT PRIMARY KEY,
 		revoked_at DATETIME NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS approvals (
+		uuid TEXT NOT NULL,
+		revoker TEXT NOT NULL,
+		PRIMARY KEY (uuid, revoker)
+	);
 	CREATE TABLE IF NOT EXISTS feedback (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		device_uuid TEXT NOT NULL,
@@ -104,6 +109,25 @@ func (s *SQLiteStore) IsDeviceRevoked(ctx context.Context, uuid string) (bool, e
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// ApproveRevokers only ever adds: a thief with the device cannot drop the
+// owner's approval, and unpairing does not remove one either.
+func (s *SQLiteStore) ApproveRevokers(ctx context.Context, uuid string, revokers []string) error {
+	for _, revoker := range revokers {
+		query := `INSERT OR IGNORE INTO approvals (uuid, revoker) VALUES (?, ?)`
+		if _, err := s.db.ExecContext(ctx, query, uuid, revoker); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) CanRevoke(ctx context.Context, target string, requester string) (bool, error) {
+	query := `SELECT count(*) FROM approvals WHERE uuid = ? AND revoker = ?`
+	var count int
+	err := s.db.QueryRowContext(ctx, query, target, requester).Scan(&count)
+	return count > 0, err
 }
 
 func (s *SQLiteStore) Close() error {

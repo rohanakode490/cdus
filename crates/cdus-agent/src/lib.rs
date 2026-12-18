@@ -1075,7 +1075,9 @@ pub fn daemon_loop(
                     } else {
                         info!("Revoking remote device: {}", uuid);
                         // Notify relay
-                        let _ = pm.relay_manager().revoke_device(uuid.clone());
+                        if let Err(e) = pm.relay_manager().revoke_device(uuid.clone()) {
+                            warn!("Relay did not revoke {}: {}", uuid, e);
+                        }
 
                         // Record in store and remove paired device
                         let _ = store.record_revoked_device(&uuid, now_ts);

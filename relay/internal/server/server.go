@@ -86,11 +86,11 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.Dir("static")))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("POST /v1/register", s.handleRegister)
-	mux.HandleFunc("POST /v1/revoke", s.handleRevoke)
-	mux.HandleFunc("POST /v1/pairing/token", s.handleCreateToken)
-	mux.HandleFunc("GET /v1/signaling", s.handleSignaling)
-	mux.HandleFunc("GET /v1/turn", s.handleGetTurnCredentials)
+	mux.HandleFunc("POST /v1/register", signed(s.handleRegister))
+	mux.HandleFunc("POST /v1/revoke", signed(s.handleRevoke))
+	mux.HandleFunc("POST /v1/pairing/token", signed(s.handleCreateToken))
+	mux.HandleFunc("GET /v1/signaling", signed(s.handleSignaling))
+	mux.HandleFunc("GET /v1/turn", signed(s.handleGetTurnCredentials))
 	mux.HandleFunc("GET /stats", s.handleStats)
 	mux.HandleFunc("POST /v1/feedback", s.handleFeedback)
 	mux.HandleFunc("POST /v1/telemetry", s.handleTelemetry)
@@ -115,7 +115,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(stats)
 }
 
-func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request, signer string) {
 	var req struct {
 		UUID string `json:"uuid"`
 	}
@@ -126,6 +126,29 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 
 	if req.UUID == "" {
 		http.Error(w, "missing uuid", http.StatusBadRequest)
+		return
+	}
+
+	if !s.authorize(w, r, signer, signer) {
+		return
+	}
+	allowed := signer == req.UUID
+	if !allowed {
+		var err error
+		if allowed, err = s.store.CanRevoke(r.Context(), req.UUID, signer); err != nil {
+			s.logger.Error("failed to check approval", "error", err, "uuid", req.UUID)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
+	if !allowed {
+		http.Error(w, "not approved by that device", http.StatusForbidden)
+		return
+	}
+
+	// Clients answer a notice by revoking again, so only announce it once.
+	if done, err := s.store.IsDeviceRevoked(r.Context(), req.UUID); err == nil && done {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
@@ -174,9 +197,11 @@ func (s *Server) RunBackgroundTasks(ctx context.Context) {
 type registerRequest struct {
 	UUID      string `json:"uuid"`
 	PublicKey string `json:"public_key"`
+	// Devices the sender paired with, which may therefore revoke it.
+	Revokers []string `json:"revokers"`
 }
 
-func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, signer string) {
 	var req registerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -185,6 +210,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	if req.UUID == "" || req.PublicKey == "" {
 		http.Error(w, "missing uuid or public_key", http.StatusBadRequest)
+		return
+	}
+	if !s.authorize(w, r, signer, req.UUID) {
 		return
 	}
 
@@ -200,6 +228,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.store.ApproveRevokers(r.Context(), req.UUID, req.Revokers); err != nil {
+		s.logger.Error("failed to save approvals", "error", err, "uuid", req.UUID)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -211,17 +245,14 @@ type tokenResponse struct {
 	Token string `json:"token"`
 }
 
-func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request, signer string) {
 	var req tokenRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
 
-	// Verify device exists and is not revoked
-	revoked, err := s.store.IsDeviceRevoked(r.Context(), req.UUID)
-	if err != nil || revoked {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !s.authorize(w, r, signer, req.UUID) {
 		return
 	}
 
@@ -229,18 +260,14 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(tokenResponse{Token: token})
 }
 
-func (s *Server) handleSignaling(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSignaling(w http.ResponseWriter, r *http.Request, signer string) {
 	deviceUUID := r.URL.Query().Get("uuid")
 	if deviceUUID == "" {
 		http.Error(w, "missing uuid", http.StatusBadRequest)
 		return
 	}
 
-	// In a real scenario, we'd verify a session token or Noise handshake state here.
-	// For MVP, we trust the UUID if it's registered and not revoked.
-	revoked, err := s.store.IsDeviceRevoked(r.Context(), deviceUUID)
-	if err != nil || revoked {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !s.authorize(w, r, signer, deviceUUID) {
 		return
 	}
 
@@ -253,17 +280,14 @@ type turnResponse struct {
 	URLs     []string `json:"urls"`
 }
 
-func (s *Server) handleGetTurnCredentials(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGetTurnCredentials(w http.ResponseWriter, r *http.Request, signer string) {
 	deviceUUID := r.URL.Query().Get("uuid")
 	if deviceUUID == "" {
 		http.Error(w, "missing uuid", http.StatusBadRequest)
 		return
 	}
 
-	// Verify device exists and is not revoked
-	revoked, err := s.store.IsDeviceRevoked(r.Context(), deviceUUID)
-	if err != nil || revoked {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !s.authorize(w, r, signer, deviceUUID) {
 		return
 	}
 
@@ -273,7 +297,9 @@ func (s *Server) handleGetTurnCredentials(w http.ResponseWriter, r *http.Request
 
 	secret := os.Getenv("TURN_SECRET")
 	if secret == "" {
-		secret = "v1-default-secret-replace-me" // For MVP/Test
+		s.logger.Warn("TURN_SECRET is not set, so TURN is disabled")
+		http.Error(w, "TURN not configured", http.StatusServiceUnavailable)
+		return
 	}
 	turnURL := os.Getenv("TURN_URL")
 	if turnURL == "" {

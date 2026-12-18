@@ -128,3 +128,11 @@ func TestHub_Run(t *testing.T) {
 	h.DisconnectClient("client-1")
 	assertClientCount(t, h, 1, 100*time.Millisecond)
 }
+
+func (m *mockStore) ApproveRevokers(ctx context.Context, uuid string, revokers []string) error {
+	return nil
+}
+
+func (m *mockStore) CanRevoke(ctx context.Context, target string, requester string) (bool, error) {
+	return false, nil
+}

@@ -110,6 +110,7 @@ fn main() {
     // Initialize Relay Manager
     let (tx, rx) = flume::unbounded::<IpcMessage>();
     let (relay, relay_rx) = RelayManager::new(node_id.clone(), cli.relay_url.clone(), tx.clone());
+    let relay = relay.with_identity(&private_key, Arc::clone(&store));
     let relay = Arc::new(relay);
     let relay_rx_opt = Arc::new(Mutex::new(Some(relay_rx)));
 

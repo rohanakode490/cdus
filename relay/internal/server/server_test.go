@@ -69,6 +69,17 @@ func (m *mockStore) SaveTelemetry(ctx context.Context, deviceUUID string, payloa
 	return nil
 }
 
+var dev, other = newDevice(), newDevice()
+
+// signAs signs req as whichever test device owns id, defaulting to dev.
+func signAs(req *http.Request, id string, body []byte) {
+	signer := dev
+	if id == other.id {
+		signer = other
+	}
+	req.Header = signer.headers(req.Method, req.URL.Path, string(body), time.Now())
+}
+
 func TestHandleRegister(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -79,7 +90,7 @@ func TestHandleRegister(t *testing.T) {
 		{
 			name: "success",
 			reqBody: registerRequest{
-				UUID:      "device-1",
+				UUID:      dev.id,
 				PublicKey: "key-1",
 			},
 			expectedOk: http.StatusCreated,
@@ -99,7 +110,7 @@ func TestHandleRegister(t *testing.T) {
 		{
 			name: "db-error",
 			reqBody: registerRequest{
-				UUID:      "device-2",
+				UUID:      other.id,
 				PublicKey: "key-2",
 			},
 			regError:   errors.New("db error"),
@@ -123,6 +134,8 @@ func TestHandleRegister(t *testing.T) {
 			}
 
 			req, _ := http.NewRequest("POST", "/v1/register", bytes.NewBuffer(body))
+			request, _ := tt.reqBody.(registerRequest)
+			signAs(req, request.UUID, body)
 			rr := httptest.NewRecorder()
 
 			srv.Routes().ServeHTTP(rr, req)
@@ -143,19 +156,19 @@ func TestHandleCreateToken(t *testing.T) {
 	}{
 		{
 			name:       "success",
-			uuid:       "device-1",
+			uuid:       dev.id,
 			expectedOk: http.StatusOK,
 		},
 		{
 			name:       "revoked",
-			uuid:       "device-1",
+			uuid:       dev.id,
 			revoked:    true,
-			expectedOk: http.StatusUnauthorized,
+			expectedOk: http.StatusForbidden,
 		},
 		{
 			name:       "unregistered",
 			uuid:       "device-unknown",
-			expectedOk: http.StatusOK, // In current implementation, we only check revocation
+			expectedOk: http.StatusUnauthorized,
 		},
 	}
 
@@ -171,6 +184,7 @@ func TestHandleCreateToken(t *testing.T) {
 
 			reqBody, _ := json.Marshal(tokenRequest{UUID: tt.uuid})
 			req, _ := http.NewRequest("POST", "/v1/pairing/token", bytes.NewBuffer(reqBody))
+			signAs(req, tt.uuid, reqBody)
 			rr := httptest.NewRecorder()
 
 			srv.Routes().ServeHTTP(rr, req)
@@ -232,7 +246,7 @@ func TestTokenManager_Cleanup(t *testing.T) {
 	tm.mu.Unlock()
 
 	// Create a valid token
-	validID := tm.Create("device-1")
+	validID := tm.Create(dev.id)
 
 	tm.Cleanup()
 
@@ -246,6 +260,7 @@ func TestTokenManager_Cleanup(t *testing.T) {
 }
 
 func TestHandleGetTurnCredentials(t *testing.T) {
+	t.Setenv("TURN_SECRET", "test-secret")
 	tests := []struct {
 		name       string
 		uuid       string
@@ -254,14 +269,14 @@ func TestHandleGetTurnCredentials(t *testing.T) {
 	}{
 		{
 			name:       "success",
-			uuid:       "device-1",
+			uuid:       dev.id,
 			expectedOk: http.StatusOK,
 		},
 		{
 			name:       "revoked",
-			uuid:       "device-1",
+			uuid:       dev.id,
 			revoked:    true,
-			expectedOk: http.StatusUnauthorized,
+			expectedOk: http.StatusForbidden,
 		},
 		{
 			name:       "missing-uuid",
@@ -285,6 +300,7 @@ func TestHandleGetTurnCredentials(t *testing.T) {
 				url += "?uuid=" + tt.uuid
 			}
 			req, _ := http.NewRequest("GET", url, nil)
+			signAs(req, tt.uuid, nil)
 			rr := httptest.NewRecorder()
 
 			srv.Routes().ServeHTTP(rr, req)
@@ -315,7 +331,7 @@ func TestHandleRevoke(t *testing.T) {
 		{
 			name: "success",
 			reqBody: map[string]string{
-				"uuid": "device-1",
+				"uuid": dev.id,
 			},
 			expectedOk: http.StatusOK,
 		},
@@ -349,6 +365,7 @@ func TestHandleRevoke(t *testing.T) {
 			}
 
 			req, _ := http.NewRequest("POST", "/v1/revoke", bytes.NewBuffer(body))
+			signAs(req, dev.id, body)
 			rr := httptest.NewRecorder()
 
 			srv.Routes().ServeHTTP(rr, req)
@@ -358,7 +375,7 @@ func TestHandleRevoke(t *testing.T) {
 			}
 
 			if tt.name == "success" {
-				revoked, _ := ms.IsDeviceRevoked(context.Background(), "device-1")
+				revoked, _ := ms.IsDeviceRevoked(context.Background(), dev.id)
 				if !revoked {
 					t.Errorf("expected device to be revoked in store")
 				}
@@ -377,7 +394,7 @@ func TestHandleFeedback(t *testing.T) {
 	srv := NewServer(ms, h, logger)
 
 	reqBody := feedbackRequest{
-		DeviceUUID: "device-1",
+		DeviceUUID: dev.id,
 		Content:    "great app!",
 		Logs:       "some logs",
 	}
@@ -403,7 +420,7 @@ func TestHandleTelemetry(t *testing.T) {
 	srv := NewServer(ms, h, logger)
 
 	reqBody := telemetryRequest{
-		DeviceUUID: "device-1",
+		DeviceUUID: dev.id,
 		Payload:    `{"sync_events": 5}`,
 	}
 	body, _ := json.Marshal(reqBody)
@@ -416,4 +433,12 @@ func TestHandleTelemetry(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Errorf("expected status %d, got %d", http.StatusOK, rr.Code)
 	}
+}
+
+func (m *mockStore) ApproveRevokers(ctx context.Context, uuid string, revokers []string) error {
+	return nil
+}
+
+func (m *mockStore) CanRevoke(ctx context.Context, target string, requester string) (bool, error) {
+	return false, nil
 }
