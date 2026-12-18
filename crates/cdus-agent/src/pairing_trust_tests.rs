@@ -96,6 +96,7 @@ fn payload(id: &str, intent: HandshakeIntent) -> Vec<u8> {
         libp2p_addresses: vec![],
         oob_secret: None,
         intent: Some(intent),
+        sas_nonce: None,
     })
     .unwrap()
 }
@@ -230,4 +231,112 @@ fn qr_secret_is_never_sent_to_the_connecting_device() {
     let n = noise.read_message(&next_reply(&victim), &mut buf).unwrap();
     let reply: HandshakePayload = serde_json::from_slice(&buf[..n]).unwrap();
     assert_eq!(reply.oob_secret, None);
+}
+
+// A man in the middle must not be able to search for a matching PIN, so the
+// initiator commits to a random value before it sees the responder's reply.
+
+fn shown_pin(n: &Node) -> Option<String> {
+    n.pairing.lock().as_ref().map(|s| s.pin.clone())
+}
+
+/// XX pairing over the relay with the given message 1 and message 3 payloads.
+fn relay_xx(victim: &Node, peer: &Node, first: &[u8], last: serde_json::Value) {
+    let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &peer.key)
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0x00];
+    msg.extend(write(&mut noise, first));
+    send(victim, &peer.id, msg);
+    let mut buf = [0u8; 2048];
+    noise.read_message(&next_reply(victim), &mut buf).unwrap();
+    let last = serde_json::to_vec(&last).unwrap();
+    send(victim, &peer.id, write(&mut noise, &last));
+}
+
+fn last_payload(id: &str, sas_nonce: Option<String>) -> serde_json::Value {
+    serde_json::json!({ "label": "Peer", "node_id": id, "libp2p_addresses": [],
+        "oob_secret": null, "intent": "Pair", "sas_nonce": sas_nonce })
+}
+
+#[test]
+fn relay_pairing_without_a_commitment_is_refused() {
+    let victim = node(5961, None);
+    let peer = node(5962, None);
+    relay_xx(&victim, &peer, &[], last_payload(&peer.id, None));
+    assert_eq!(shown_pin(&victim), None);
+}
+
+#[test]
+fn relay_pairing_that_reveals_another_value_is_refused() {
+    let victim = node(5971, None);
+    let peer = node(5972, None);
+    let reveal = Some(hex::encode([7u8; 32]));
+    relay_xx(&victim, &peer, &[1u8; 32], last_payload(&peer.id, reveal));
+    assert_eq!(shown_pin(&victim), None);
+}
+
+#[test]
+fn lan_pairing_without_a_commitment_is_refused() {
+    let victim = node(5981, None);
+    let peer = node(5982, None);
+    let listener = Arc::clone(&victim.pm);
+    thread::spawn(move || listener.start_listener());
+    thread::sleep(Duration::from_millis(100));
+
+    let stream = std::net::TcpStream::connect("127.0.0.1:5981").unwrap();
+    let (mut ws, _) = tungstenite::client("ws://127.0.0.1:5981/pairing", stream).unwrap();
+    let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &peer.key)
+        .build_initiator()
+        .unwrap();
+    let mut first = vec![0x00];
+    first.extend(write(&mut noise, &[]));
+    ws.send(tungstenite::Message::Binary(first)).unwrap();
+    let mut buf = [0u8; 2048];
+    noise
+        .read_message(&ws.read().unwrap().into_data(), &mut buf)
+        .unwrap();
+    let last = serde_json::to_vec(&last_payload(&peer.id, None)).unwrap();
+    ws.send(tungstenite::Message::Binary(write(&mut noise, &last)))
+        .unwrap();
+    thread::sleep(Duration::from_millis(500));
+
+    assert_eq!(shown_pin(&victim), None);
+}
+
+#[test]
+fn unknown_device_cannot_start_pairing_with_ik() {
+    let victim = node(5991, None);
+    let stranger = node(5992, None);
+    let victim_key = victim.store.get_local_static_key().unwrap();
+    let mut noise = builder("Noise_IK_25519_ChaChaPoly_BLAKE2s", &stranger.key)
+        .remote_public_key(&victim_key)
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0x01];
+    msg.extend(write(
+        &mut noise,
+        &payload(&stranger.id, HandshakeIntent::Pair),
+    ));
+    send(&victim, &stranger.id, msg);
+    assert_eq!(shown_pin(&victim), None);
+}
+
+#[test]
+fn honest_relay_pairing_shows_the_same_pin_on_both_sides() {
+    let a = node(6001, None);
+    let b = node(6002, None);
+    let forward = |from: &Node, to: &Node| {
+        let msg = from.relay_out.recv_timeout(Duration::from_secs(2)).unwrap();
+        let bytes = general_purpose::STANDARD.decode(msg.payload).unwrap();
+        to.pm.handle_relay_message(from.id.clone(), bytes);
+    };
+    a.pm.initiate_remote_pairing(b.id.clone());
+    forward(&a, &b);
+    forward(&b, &a);
+    forward(&a, &b);
+
+    let pin = shown_pin(&a).unwrap();
+    assert_eq!(pin.len(), 4);
+    assert_eq!(shown_pin(&b), Some(pin));
 }

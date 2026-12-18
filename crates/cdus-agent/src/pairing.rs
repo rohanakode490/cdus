@@ -39,6 +39,9 @@ pub struct HandshakePayload {
     pub libp2p_addresses: Vec<String>,
     pub oob_secret: Option<String>,
     pub intent: Option<HandshakeIntent>,
+    /// Hex value behind the initiator's message 1 commitment (XX message 3 only).
+    #[serde(default)]
+    pub sas_nonce: Option<String>,
 }
 
 #[derive(Clone)]
@@ -51,6 +54,11 @@ pub struct ActivePairingState {
     pub handshake: Arc<Mutex<Option<HandshakeState>>>,
     pub silent: bool,
     pub is_reconnect: bool,
+    /// PIN commitment state between relay messages: the initiator's nonce, or
+    /// the commitment the responder received.
+    pub sas: Vec<u8>,
+    /// Responder only: handshake hash after message 2, which the PIN covers.
+    pub sas_hash: Vec<u8>,
 }
 
 pub struct SyncManager {
@@ -347,6 +355,13 @@ impl PairingManager {
                         return Err(anyhow::anyhow!("Key mismatch for {}", remote_node_id));
                     }
 
+                    // For XX, message 1 carries only the PIN commitment.
+                    let sas = if use_ik {
+                        Vec::new()
+                    } else {
+                        initiator_payload_buf[..payload_len].to_vec()
+                    };
+
                     // Stale pairing check
                     if let Some(HandshakeIntent::Reconnect) = initiator_payload_opt
                         .as_ref()
@@ -363,6 +378,11 @@ impl PairingManager {
                                 .send_signal(source_uuid, serde_json::to_vec(&err_sig).unwrap());
                             return Ok(());
                         }
+                    }
+
+                    // IK leaves no room for the commitment, so it is for known keys only.
+                    if use_ik && trust != PeerTrust::Trusted {
+                        return Err(anyhow::anyhow!("Unknown device tried IK pairing"));
                     }
 
                     let self_label = self
@@ -385,6 +405,7 @@ impl PairingManager {
                         } else {
                             HandshakeIntent::Pair
                         }),
+                        sas_nonce: None,
                     };
                     let self_payload_bytes = serde_json::to_vec(&self_payload).unwrap();
                     let mut out_buf = [0u8; 1024];
@@ -405,17 +426,13 @@ impl PairingManager {
                             }
 
                             // Initialize active pairing state
-                            let mut pin = String::new();
-                            if noise.is_handshake_finished() {
-                                let h = noise.get_handshake_hash();
-                                pin = derive_pin(h);
-                            }
+                            let sas_hash = noise.get_handshake_hash().to_vec();
 
                             let trusted = trust == PeerTrust::Trusted;
                             let has_active_oob = self.active_oob_secret.lock().is_some();
 
                             *ap = Some(ActivePairingState {
-                                pin,
+                                pin: String::new(),
                                 is_initiator: false,
                                 remote_id: remote_node_id.clone(),
                                 remote_label: initiator_label.clone(),
@@ -423,6 +440,8 @@ impl PairingManager {
                                 handshake: Arc::new(Mutex::new(Some(noise))),
                                 silent: trusted || has_active_oob,
                                 is_reconnect: trusted,
+                                sas,
+                                sas_hash,
                             });
 
                             // Start monitoring for confirmation
@@ -456,6 +475,7 @@ impl PairingManager {
                         if noise.is_handshake_finished() {
                             info!("Handshake finished via relay with {}", source_uuid);
 
+                            // IK only: the peer's key was pinned, no PIN is compared.
                             let h = noise.get_handshake_hash();
                             state.pin = derive_pin(h);
 
@@ -517,6 +537,20 @@ impl PairingManager {
                                     drop(handshake_lock);
                                     *ap = None;
                                     return Err(anyhow::anyhow!("Untrusted relay peer"));
+                                }
+
+                                let nonce = check_reveal(
+                                    &state.sas,
+                                    payload.sas_nonce.as_deref(),
+                                    noise.get_remote_static(),
+                                );
+                                if trust != PeerTrust::Trusted && nonce.is_none() {
+                                    drop(handshake_lock);
+                                    *ap = None;
+                                    return Err(anyhow::anyhow!("PIN commitment not met"));
+                                }
+                                if let Some(nonce) = nonce {
+                                    state.pin = sas_pin(&state.sas_hash, &nonce);
                                 }
 
                                 // Stale pairing check
@@ -621,6 +655,8 @@ impl PairingManager {
                                 state.remote_id = remote_node_id.clone();
                                 state.remote_label = remote_label;
 
+                                let sas_hash = noise.get_handshake_hash().to_vec();
+
                                 let mut oob_secret = None;
                                 {
                                     let target = self.target_oob_secret.lock();
@@ -656,9 +692,10 @@ impl PairingManager {
                                     } else {
                                         HandshakeIntent::Pair
                                     }),
+                                    sas_nonce: Some(hex::encode(&state.sas)),
                                 };
                                 let self_payload_bytes = serde_json::to_vec(&self_payload).unwrap();
-                                let mut out_buf = [0u8; 1024];
+                                let mut out_buf = [0u8; 2048];
                                 match noise.write_message(&self_payload_bytes, &mut out_buf) {
                                     Ok(n) => {
                                         info!(
@@ -673,8 +710,7 @@ impl PairingManager {
 
                                         if noise.is_handshake_finished() {
                                             info!("Handshake finished via relay with {} (after sending step 3)", source_uuid);
-                                            let h = noise.get_handshake_hash();
-                                            state.pin = derive_pin(h);
+                                            state.pin = sas_pin(&sas_hash, &state.sas);
                                             info!(
                                                 "Relay pairing with {} ({}) successful. PIN: {}",
                                                 state.remote_label, state.remote_id, state.pin
@@ -936,11 +972,22 @@ impl PairingManager {
             } else {
                 HandshakeIntent::Pair
             }),
+            sas_nonce: None,
         };
         let initiator_payload_bytes = serde_json::to_vec(&initiator_payload).unwrap();
 
+        let nonce: [u8; 32] = rand::random();
+        let first = if use_ik {
+            initiator_payload_bytes
+        } else {
+            match local_static_key(&self.private_key) {
+                Ok(key) => sas_commit(&nonce, &key).to_vec(),
+                Err(e) => return error!("Cannot commit to PIN: {}", e),
+            }
+        };
+
         let mut buf = [0u8; 1024];
-        match noise.write_message(&initiator_payload_bytes, &mut buf) {
+        match noise.write_message(&first, &mut buf) {
             Ok(n) => {
                 info!(
                     "Sending handshake initiation (step 1) to {} via relay using {}",
@@ -979,6 +1026,8 @@ impl PairingManager {
                     handshake: Arc::new(Mutex::new(Some(noise))),
                     silent: use_ik || has_oob,
                     is_reconnect: use_ik,
+                    sas: nonce.to_vec(),
+                    sas_hash: Vec::new(),
                 });
 
                 if use_ik || has_oob {
@@ -1056,11 +1105,22 @@ impl PairingManager {
                 .collect(),
             oob_secret: None,
             intent: Some(HandshakeIntent::Reconnect),
+            sas_nonce: None,
         };
         let initiator_payload_bytes = serde_json::to_vec(&initiator_payload).unwrap();
 
+        let nonce: [u8; 32] = rand::random();
+        let first = if use_ik {
+            initiator_payload_bytes
+        } else {
+            match local_static_key(&self.private_key) {
+                Ok(key) => sas_commit(&nonce, &key).to_vec(),
+                Err(e) => return error!("Cannot commit to PIN: {}", e),
+            }
+        };
+
         let mut buf = [0u8; 1024];
-        match noise.write_message(&initiator_payload_bytes, &mut buf) {
+        match noise.write_message(&first, &mut buf) {
             Ok(n) => {
                 info!(
                     "Sending silent handshake initiation (step 1) to {} via relay using {}",
@@ -1094,6 +1154,8 @@ impl PairingManager {
                     handshake: Arc::new(Mutex::new(Some(noise))),
                     silent: use_ik,
                     is_reconnect: true,
+                    sas: nonce.to_vec(),
+                    sas_hash: Vec::new(),
                 });
 
                 self.monitor_relay_pairing(target_uuid);
@@ -1851,6 +1913,7 @@ fn handle_incoming_connection_inner(
             .collect(),
         oob_secret: None,
         intent: None, // Responder doesn't need to send intent
+        sas_nonce: None,
     };
     let self_payload_bytes = serde_json::to_vec(&self_payload).map_err(|e| anyhow::anyhow!(e))?;
 
@@ -1859,6 +1922,8 @@ fn handle_incoming_connection_inner(
         .write_message(&self_payload_bytes, &mut buf)
         .map_err(|e| anyhow::anyhow!(e))?;
     ws.send(Message::Binary(buf[..n].to_vec()))?;
+    let sas_hash = noise.get_handshake_hash().to_vec();
+    let mut sas_nonce = None;
 
     let mut initiator_label = "Unknown Device".to_string();
     let mut remote_node_id = String::new();
@@ -1894,6 +1959,7 @@ fn handle_incoming_connection_inner(
             remote_node_id = initiator_payload.node_id;
             initiator_oob_secret = initiator_payload.oob_secret;
             initiator_intent = initiator_payload.intent;
+            sas_nonce = initiator_payload.sas_nonce;
 
             // Peer Exchange: Inject libp2p addresses
             if let Ok(peer_id) = remote_node_id.parse::<libp2p::PeerId>() {
@@ -1954,8 +2020,6 @@ fn handle_incoming_connection_inner(
     }
 
     // Handshake finished.
-    let h = noise.get_handshake_hash();
-    let pin = derive_pin(h);
     let remote_static = noise.get_remote_static().map(|s| s.to_vec());
 
     info!(
@@ -1990,6 +2054,19 @@ fn handle_incoming_connection_inner(
             write_ws_framed(&mut ws, &mut transport, &[0xFF])?;
             return Err(anyhow::anyhow!("Stale pairing"));
         }
+    }
+
+    // An unknown device must use XX and honour its commitment from message 1.
+    let mut pin = String::new();
+    if !is_paired {
+        let nonce = check_reveal(
+            &initiator_payload_buf[..payload_len],
+            sas_nonce.as_deref(),
+            remote_static.as_deref(),
+        )
+        .filter(|_| !use_ik)
+        .ok_or_else(|| anyhow::anyhow!("PIN commitment not met"))?;
+        pin = sas_pin(&sas_hash, &nonce);
     }
 
     if is_paired {
@@ -2044,6 +2121,8 @@ fn handle_incoming_connection_inner(
                 handshake: Arc::new(Mutex::new(None)),
                 silent: false, // Always show modal for first-time pairing
                 is_reconnect: false,
+                sas: Vec::new(),
+                sas_hash: Vec::new(),
             });
         }
 
@@ -2271,15 +2350,17 @@ fn handle_outgoing_connection_inner(
                 .collect(),
             oob_secret: None,
             intent: Some(HandshakeIntent::Reconnect),
+            sas_nonce: None,
         })
     } else {
         None
     };
 
+    let nonce: [u8; 32] = rand::random();
     let initiator_payload_bytes = if let Some(p) = initiator_payload {
         serde_json::to_vec(&p).map_err(|e| anyhow::anyhow!(e))?
     } else {
-        Vec::new()
+        sas_commit(&nonce, &local_static_key(&priv_key)?).to_vec()
     };
 
     let n = noise
@@ -2309,6 +2390,7 @@ fn handle_outgoing_connection_inner(
             return Err(anyhow::anyhow!("Responder sent an empty handshake payload"));
         }
 
+        let sas_hash = noise.get_handshake_hash().to_vec();
         let mut responder_label = "Unknown Device".to_string();
         let mut remote_node_id = target_node_id.unwrap_or_default();
 
@@ -2374,6 +2456,7 @@ fn handle_outgoing_connection_inner(
                 } else {
                     HandshakeIntent::Pair
                 }),
+                sas_nonce: Some(hex::encode(nonce)),
             };
             let self_payload_bytes =
                 serde_json::to_vec(&self_payload).map_err(|e| anyhow::anyhow!(e))?;
@@ -2384,8 +2467,12 @@ fn handle_outgoing_connection_inner(
         }
 
         // Handshake finished.
-        let h = noise.get_handshake_hash();
-        let pin = derive_pin(h);
+        // IK only reaches a pinned key, so its PIN is never compared.
+        let pin = if use_ik {
+            derive_pin(noise.get_handshake_hash())
+        } else {
+            sas_pin(&sas_hash, &nonce)
+        };
         let remote_static = noise.get_remote_static().map(|s| s.to_vec());
 
         info!(
@@ -2456,6 +2543,8 @@ fn handle_outgoing_connection_inner(
                     handshake: Arc::new(Mutex::new(None)),
                     silent: false, // Always show modal for first-time pairing
                     is_reconnect: false,
+                    sas: Vec::new(),
+                    sas_hash: Vec::new(),
                 });
             }
 
@@ -2899,6 +2988,38 @@ fn read_ws_framed(
         Err(tungstenite::Error::Io(e)) => Err(e),
         Err(e) => Err(std::io::Error::other(e)),
     }
+}
+
+// Short authentication string with commitment. Without it, a man in the middle
+// can try keys until the PINs on both sides match. The initiator commits to a
+// nonce before seeing the responder's ephemeral key and reveals it afterwards,
+// so neither side of the PIN can be chosen after the other is known.
+fn sas_commit(nonce: &[u8], static_key: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("cdus-v1-sas-commit");
+    hasher.update(nonce);
+    hasher.update(static_key);
+    hasher.finalize().into()
+}
+
+fn local_static_key(private_key: &[u8]) -> Result<[u8; 32]> {
+    let private: [u8; 32] = private_key.try_into()?;
+    let secret = x25519_dalek::StaticSecret::from(private);
+    Ok(x25519_dalek::PublicKey::from(&secret).to_bytes())
+}
+
+/// The revealed nonce, if it is what the peer committed to.
+fn check_reveal(
+    commitment: &[u8],
+    nonce_hex: Option<&str>,
+    static_key: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let nonce = hex::decode(nonce_hex?).ok()?;
+    (commitment == sas_commit(&nonce, static_key?).as_slice()).then_some(nonce)
+}
+
+/// `hash` is the handshake hash right after message 2.
+fn sas_pin(hash: &[u8], nonce: &[u8]) -> String {
+    derive_pin(&[hash, nonce].concat())
 }
 
 fn derive_pin(h: &[u8]) -> String {
