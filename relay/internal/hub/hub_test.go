@@ -136,3 +136,35 @@ func (m *mockStore) ApproveRevokers(ctx context.Context, uuid string, revokers [
 func (m *mockStore) CanRevoke(ctx context.Context, target string, requester string) (bool, error) {
 	return false, nil
 }
+
+// A dropped device often reconnects before the relay notices the old socket died.
+func TestHub_ReconnectSurvivesOldConnectionCleanup(t *testing.T) {
+	h := NewHub(newMockStore(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx)
+
+	old := &Client{hub: h, uuid: "device-1", send: make(chan []byte, 1)}
+	fresh := &Client{hub: h, uuid: "device-1", send: make(chan []byte, 1)}
+	h.register <- old
+	h.register <- fresh
+	h.unregister <- old // the old socket finally times out
+
+	h.broadcast <- domain.SignalMessage{TargetUUID: "device-1", Payload: []byte("hello")}
+	select {
+	case _, open := <-fresh.send:
+		if !open {
+			t.Fatal("new connection was closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new connection got no message")
+	}
+	select {
+	case _, open := <-old.send:
+		if open {
+			t.Fatal("old connection got a message")
+		}
+	default:
+		t.Fatal("replaced connection was left open")
+	}
+}

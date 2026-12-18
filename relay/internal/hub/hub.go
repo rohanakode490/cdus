@@ -140,6 +140,10 @@ func (h *Hub) Run(ctx context.Context) {
 		select {
 		case client := <-h.register:
 			h.mu.Lock()
+			// Closing send ends the replaced connection's writer and socket.
+			if old, ok := h.clients[client.uuid]; ok {
+				close(old.send)
+			}
 			h.clients[client.uuid] = client
 			h.recentActivity = append(h.recentActivity, fmt.Sprintf("Device %s connected", client.uuid[:8]))
 			if len(h.recentActivity) > 10 {
@@ -148,7 +152,8 @@ func (h *Hub) Run(ctx context.Context) {
 			h.mu.Unlock()
 		case client := <-h.unregister:
 			h.mu.Lock()
-			if _, ok := h.clients[client.uuid]; ok {
+			// A replaced connection must not remove its successor.
+			if h.clients[client.uuid] == client {
 				delete(h.clients, client.uuid)
 				close(client.send)
 				h.recentActivity = append(h.recentActivity, fmt.Sprintf("Device %s disconnected", client.uuid[:8]))
