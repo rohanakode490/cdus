@@ -6,6 +6,7 @@ import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import QRCode from "qrcode";
 import { Html5Qrcode } from "html5-qrcode";
+import { html, raw, safeImageUrl, safeLinkUrl } from "./html";
 import { 
   SVG_GLOBE, 
   SVG_CLIPBOARD, 
@@ -253,11 +254,11 @@ async function renderAuditLogs() {
       itemEl.className = "audit-item";
       
       const timeStr = new Date(Number(log.timestamp)).toLocaleString();
-      itemEl.innerHTML = `
+      itemEl.innerHTML = html`
         <span class="audit-badge ${log.event_type}">${log.event_type}</span>
         <div class="audit-content">${log.content}</div>
         <span class="audit-time">${timeStr}</span>
-      `;
+      `.value;
       
       listContainer.appendChild(itemEl);
     });
@@ -342,11 +343,11 @@ function renderNotesListOnly() {
         hour12: false
       });
 
-      card.innerHTML = `
+      card.innerHTML = html`
         <div class="note-card-title">${note.title || "Untitled Note"}</div>
         <div class="note-card-snippet">${snippet}</div>
         <div class="note-card-time">${timeStr}</div>
-      `;
+      `.value;
 
       card.addEventListener("click", () => {
         selectNote(note.doc_id);
@@ -578,36 +579,36 @@ function filterAndRenderClipboard() {
       ? `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-eye-off"><line x1="1" y1="1" x2="23" y2="23"></line><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><path d="M1 12s4-8 11-8a9.12 9.12 0 0 1 5.76 2"></path><path d="M20.35 14.68A18.83 18.83 0 0 1 12 20c-7 0-11-8-11-8a18.85 18.85 0 0 1 3.73-4.36"></path></svg>`
       : `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-eye"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
     const sensitiveToggle = isSensitive 
-      ? `<button class="action-btn toggle-sensitive-btn" title="${isVisible ? 'Hide password' : 'Show password'}">${eyeSvg}</button>` 
+      ? html`<button class="action-btn toggle-sensitive-btn" title="${isVisible ? 'Hide password' : 'Show password'}">${raw(eyeSvg)}</button>` 
       : "";
 
-    let displayHtml = "";
+    let displayHtml = html``;
     let isRich = false;
     
     if (isSensitive && !isVisible) {
-      displayHtml = `<div class="clipboard-content sensitive-text">••••••••••••</div>`;
+      displayHtml = html`<div class="clipboard-content sensitive-text">••••••••••••</div>`;
     } else {
       try {
         const parsed = JSON.parse(item.content);
         if (parsed && parsed.type === "image") {
           isRich = true;
-          displayHtml = `
+          displayHtml = html`
             <div class="clipboard-content rich-content image-content">
-              <img src="${parsed.data}" class="clipboard-image" alt="Clipboard Image" />
+              <img src="${safeImageUrl(parsed.data)}" class="clipboard-image" alt="Clipboard Image" />
             </div>
           `;
         } else if (parsed && parsed.type === "url") {
           isRich = true;
           const faviconHtml = parsed.favicon 
-            ? `<img src="${parsed.favicon}" class="favicon-icon" alt="" />`
-            : `<span class="favicon-fallback">${SVG_GLOBE}</span>`;
-          displayHtml = `
+            ? html`<img src="${safeImageUrl(parsed.favicon)}" class="favicon-icon" alt="" />`
+            : html`<span class="favicon-fallback">${raw(SVG_GLOBE)}</span>`;
+          displayHtml = html`
             <div class="clipboard-content rich-content url-content">
               <div class="url-metadata-container">
                 ${faviconHtml}
                 <div class="url-metadata-text">
                   <div class="url-title">${parsed.title}</div>
-                  <a href="${parsed.url}" target="_blank" class="url-link" onclick="event.stopPropagation()">${parsed.url}</a>
+                  <a href="${safeLinkUrl(parsed.url)}" target="_blank" class="url-link">${parsed.url}</a>
                 </div>
               </div>
             </div>
@@ -618,22 +619,22 @@ function filterAndRenderClipboard() {
       }
       
       if (!isRich) {
-        displayHtml = `<div class="clipboard-content">${item.content}</div>`;
+        displayHtml = html`<div class="clipboard-content">${item.content}</div>`;
       }
     }
 
     const lockSvg = item.local_only
       ? `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-lock"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>`
       : `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-unlock"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 9.9-1"></path></svg>`;
-    const localOnlyToggle = `
+    const localOnlyToggle = html`
       <button class="action-btn toggle-local-btn ${item.local_only ? 'active' : ''}" title="${item.local_only ? 'Shared sync disabled' : 'Keep on this device only'}">
-        ${lockSvg}
+        ${raw(lockSvg)}
       </button>
     `;
 
     const trashSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-trash-2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>`;
 
-    itemEl.innerHTML = `
+    itemEl.innerHTML = html`
       ${displayHtml}
       <div class="clipboard-meta">
         <span class="device-badge">${item.source}</span>
@@ -642,10 +643,10 @@ function filterAndRenderClipboard() {
       <div class="clipboard-actions">
         ${localOnlyToggle}
         ${sensitiveToggle}
-        <button class="action-btn delete-btn" title="Delete from history">${trashSvg}</button>
+        <button class="action-btn delete-btn" title="Delete from history">${raw(trashSvg)}</button>
       </div>
       <div class="copy-feedback">Copied!</div>
-    `;
+    `.value;
 
     itemEl.addEventListener("click", (e) => {
       if ((e.target as Element).closest(".action-btn")) {
@@ -660,6 +661,8 @@ function filterAndRenderClipboard() {
         console.error("Failed to copy to clipboard:", err);
       });
     });
+
+    itemEl.querySelector(".url-link")?.addEventListener("click", (e) => e.stopPropagation());
 
     const toggleLocalBtn = itemEl.querySelector(".toggle-local-btn");
     toggleLocalBtn?.addEventListener("click", async (e) => {
@@ -873,37 +876,37 @@ function renderFiles() {
 
     const isFinished = transfer.status === "error" || transfer.status === "complete" || transfer.status === "rejected";
     
-    itemEl.innerHTML = `
+    itemEl.innerHTML = html`
       <div class="transfer-icon">${statusIcon}</div>
       <div class="transfer-details">
         <div class="transfer-row">
           <span class="file-name">${transfer.fileName}</span>
           <span class="transfer-status-text ${transfer.status === "error" ? "error-text" : ""}">${transfer.status}</span>
         </div>
-        ${transfer.status === "error" ? `<div class="error-message">${sanitizeErrorMessage(transfer.error || "Unknown error")}</div>` : ""}
+        ${transfer.status === "error" ? html`<div class="error-message">${sanitizeErrorMessage(transfer.error || "Unknown error")}</div>` : ""}
         <div class="progress-bar-container small">
           <div class="progress-bar" style="width: ${transfer.progress}%"></div>
         </div>
         <div class="transfer-meta">
           <span>${transfer.direction === "incoming" ? "from" : "to"} ${getDeviceLabel(transfer.nodeId)}</span>
-          ${transfer.createdAt ? `<span class="transfer-time">• ${formatTransferTime(transfer.createdAt)}</span>` : ""}
-          ${!isFinished && transfer.speedMbps ? `<span style="color: var(--tertiary-color);">${transfer.speedMbps.toFixed(1)} Mbps</span>` : ""}
+          ${transfer.createdAt ? html`<span class="transfer-time">• ${formatTransferTime(transfer.createdAt)}</span>` : ""}
+          ${!isFinished && transfer.speedMbps ? html`<span style="color: var(--tertiary-color);">${transfer.speedMbps.toFixed(1)} Mbps</span>` : ""}
           <span>${transfer.status === "complete" ? "Done" : transfer.status === "error" ? "Failed" : transfer.status === "rejected" ? "Declined" : `${transfer.progress}%`}</span>
         </div>
       </div>
       <div class="transfer-actions-menu">
         <button class="options-trigger-btn" data-id="${transfer.transferId}">⋮</button>
         <div class="options-dropdown hidden" id="dropdown-${transfer.transferId}">
-          ${isFinished ? `
-            ${transfer.status === "complete" ? `<button class="open-location-btn dropdown-option" data-id="${transfer.transferId}">Show in Folder</button>` : ""}
+          ${isFinished ? html`
+            ${transfer.status === "complete" ? html`<button class="open-location-btn dropdown-option" data-id="${transfer.transferId}">Show in Folder</button>` : ""}
             <button class="dismiss-btn dropdown-option" data-id="${transfer.transferId}">Dismiss</button>
             <button class="delete-file-btn danger-option dropdown-option" data-id="${transfer.transferId}">Delete Permanently</button>
-          ` : `
+          ` : html`
             <button class="cancel-btn danger-option dropdown-option" data-id="${transfer.transferId}">Cancel</button>
           `}
         </div>
       </div>
-    `;
+    `.value;
 
     const triggerBtn = itemEl.querySelector(".options-trigger-btn");
     const dropdown = itemEl.querySelector(".options-dropdown");
@@ -1054,34 +1057,34 @@ async function renderPairedDevices() {
 
       let statusClass = "offline";
       let statusText = "Offline";
-      let pathHtml = "";
-      let actionBtnHtml = "";
+      let pathHtml = html``;
+      let actionBtnHtml = html``;
 
       if (connState.status === "online") {
         statusClass = "online";
         statusText = "Online";
         const tType = connState.transport || "Lan";
         const badgeClass = tType.toLowerCase();
-        pathHtml = `<span class="connection-path ${badgeClass}">${tType}</span>`;
-        actionBtnHtml = `
+        pathHtml = html`<span class="connection-path ${badgeClass}">${tType}</span>`;
+        actionBtnHtml = html`
           <button class="primary-btn send-file-btn" data-id="${id}">Send File</button>
           <button class="secondary-btn disconnect-btn" data-id="${id}" style="margin-left: 8px;">Disconnect</button>
         `;
       } else if (connState.status === "connecting") {
         statusClass = "connecting";
         statusText = "Connecting...";
-        actionBtnHtml = `
+        actionBtnHtml = html`
           <button class="primary-btn reconnect-now-btn" data-id="${id}" disabled>Connecting...</button>
         `;
       } else {
         statusClass = "offline";
         statusText = "Offline";
-        actionBtnHtml = `
+        actionBtnHtml = html`
           <button class="primary-btn reconnect-now-btn" data-id="${id}">Connect</button>
         `;
       }
 
-      row.innerHTML = `
+      row.innerHTML = html`
         <div class="device-info">
           <span class="device-name-label">${name}</span>
           <div class="device-status">
@@ -1092,11 +1095,11 @@ async function renderPairedDevices() {
         </div>
         <div class="device-actions">
           ${actionBtnHtml}
-          ${(connState.status === "online" && isDeveloperMode) ? `<button class="tertiary-btn benchmark-btn" data-id="${id}" style="margin-right: 8px;">Benchmark</button>` : ""}
+          ${(connState.status === "online" && isDeveloperMode) ? html`<button class="tertiary-btn benchmark-btn" data-id="${id}" style="margin-right: 8px;">Benchmark</button>` : ""}
           <button class="secondary-btn unpair-btn" data-id="${id}">Unpair</button>
           <button class="danger-btn revoke-btn" data-id="${id}" style="margin-left: 8px;">Revoke</button>
         </div>
-      `;
+      `.value;
 
       row.querySelector(".benchmark-btn")?.addEventListener("click", async () => {
         try {
@@ -1243,13 +1246,13 @@ async function updateDiscoveryList() {
       const row = document.createElement("div");
       row.className = "device-row";
       const shortId = id.substring(0, 8);
-      row.innerHTML = `
+      row.innerHTML = html`
         <div class="device-info">
           <span class="device-name-label">${name} <span class="device-id-tag">#${shortId}</span></span>
           <span class="device-type-label">${os}</span>
         </div>
         <button class="primary-btn connect-btn" data-id="${id}">Connect</button>
-      `;
+      `.value;
       
       row.querySelector(".connect-btn")?.addEventListener("click", async () => {
         try {
@@ -2391,14 +2394,14 @@ window.addEventListener("DOMContentLoaded", () => {
               ? (item.text.endsWith(".png") || item.text.endsWith(".jpg") || item.text.endsWith(".jpeg") ? SVG_IMAGE : SVG_DOCUMENT) 
               : SVG_DEVICE);
         
-        itemDiv.innerHTML = `
-          <div class="result-icon">${icon}</div>
+        itemDiv.innerHTML = html`
+          <div class="result-icon">${raw(icon)}</div>
           <div class="result-main">
-            <div class="result-text">${escapeHtml(item.text)}</div>
+            <div class="result-text">${item.text}</div>
             <div class="result-meta">${item.meta}</div>
           </div>
           <div class="result-action-hint">${item.hint}</div>
-        `;
+        `.value;
 
         itemDiv.addEventListener("click", () => {
           triggerResultAction(item);
@@ -2470,16 +2473,16 @@ window.addEventListener("DOMContentLoaded", () => {
 
     if (item.type === "clipboard") {
       let isRich = false;
-      let displayHtml = "";
+      let displayHtml = html``;
       
       try {
         const parsed = JSON.parse(item.text);
         if (parsed && parsed.type === "image") {
           isRich = true;
-          displayHtml = `
+          displayHtml = html`
             <div class="preview-title">Image Clipboard</div>
             <div style="margin-top: 8px; text-align:center;">
-              <img src="${parsed.data}" class="preview-image" alt="Clipboard Image" />
+              <img src="${safeImageUrl(parsed.data)}" class="preview-image" alt="Clipboard Image" />
             </div>
             <div class="preview-meta-row" style="margin-top: 10px;">
               <div class="preview-meta-item">
@@ -2495,9 +2498,9 @@ window.addEventListener("DOMContentLoaded", () => {
         } else if (parsed && parsed.type === "url") {
           isRich = true;
           const faviconHtml = parsed.favicon 
-            ? `<img src="${parsed.favicon}" style="width:16px; height:16px; object-fit:contain; border-radius:2px;" alt="" />`
-            : SVG_GLOBE;
-          displayHtml = `
+            ? html`<img src="${safeImageUrl(parsed.favicon)}" style="width:16px; height:16px; object-fit:contain; border-radius:2px;" alt="" />`
+            : raw(SVG_GLOBE);
+          displayHtml = html`
             <div class="preview-title" style="display:flex; align-items:center; gap:6px;">
               ${faviconHtml}
               <span>Link Metadata</span>
@@ -2509,7 +2512,7 @@ window.addEventListener("DOMContentLoaded", () => {
               </div>
               <div class="preview-meta-item" style="flex-direction:column; gap:2px; align-items:flex-start;">
                 <span class="preview-meta-label">URL:</span>
-                <a href="${parsed.url}" target="_blank" style="word-break:break-all; font-size:0.75rem; color:#00838f;" onclick="event.stopPropagation()">${parsed.url}</a>
+                <a href="${safeLinkUrl(parsed.url)}" target="_blank" class="preview-url" style="word-break:break-all; font-size:0.75rem; color:#00838f;">${parsed.url}</a>
               </div>
               <div class="preview-meta-item" style="flex-direction:column; align-items:flex-start;">
                 <span class="preview-meta-label">Origin:</span>
@@ -2526,7 +2529,7 @@ window.addEventListener("DOMContentLoaded", () => {
         const charCount = item.text.length;
         const wordCount = item.text.split(/\s+/).filter(Boolean).length;
         
-        displayHtml = `
+        displayHtml = html`
           <div class="preview-title">Text Clipboard</div>
           <div class="preview-meta-row">
             <div class="preview-meta-item">
@@ -2543,16 +2546,17 @@ window.addEventListener("DOMContentLoaded", () => {
             </div>
           </div>
           <div class="preview-body-container">
-            <div class="preview-text-snippet">${escapeHtml(item.text)}</div>
+            <div class="preview-text-snippet">${item.text}</div>
           </div>
         `;
       }
 
-      previewPane.innerHTML = displayHtml;
+      previewPane.innerHTML = displayHtml.value;
+      previewPane.querySelector(".preview-url")?.addEventListener("click", (e) => e.stopPropagation());
 
     } else if (item.type === "file") {
-      previewPane.innerHTML = `
-        <div class="preview-title">${escapeHtml(item.text)}</div>
+      previewPane.innerHTML = html`
+        <div class="preview-title">${item.text}</div>
         <div class="preview-meta-row">
           <div class="preview-meta-item" style="flex-direction:column; align-items:flex-start; gap:2px;">
             <span class="preview-meta-label">Transfer Details:</span>
@@ -2566,7 +2570,7 @@ window.addEventListener("DOMContentLoaded", () => {
         <div class="preview-body-container" id="file-snippet-container" style="display:none; width:100%;">
           <div class="preview-text-snippet" id="file-snippet-val">Loading snippet...</div>
         </div>
-      `;
+      `.value;
 
       try {
         const history: any[] = await invoke("get_file_transfer_history", { limit: 1000 });
@@ -2591,7 +2595,12 @@ window.addEventListener("DOMContentLoaded", () => {
                     if (record.file_name.endsWith(".png") || record.file_name.endsWith(".jpg") || record.file_name.endsWith(".jpeg") || record.file_name.endsWith(".webp")) {
                       snippetContainer.style.display = "block";
                       const src = convertFileSrc(record.file_path);
-                      snippetVal.innerHTML = `<img src="${src}" class="preview-image" alt="Image Preview" onerror="this.style.display='none'; this.nextElementSibling.style.display='block';" /><span style="display:none; font-style:italic;">Image preview failed</span>`;
+                      snippetVal.innerHTML = html`<img src="${safeImageUrl(src)}" class="preview-image" alt="Image Preview" /><span style="display:none; font-style:italic;">Image preview failed</span>`.value;
+                      const img = snippetVal.querySelector("img")!;
+                      img.addEventListener("error", () => {
+                        img.style.display = "none";
+                        (img.nextElementSibling as HTMLElement).style.display = "block";
+                      });
                     } else {
                       snippetContainer.style.display = "block";
                       snippetVal.textContent = "Binary file (Preview unavailable)";
@@ -2616,15 +2625,15 @@ window.addEventListener("DOMContentLoaded", () => {
       }
 
     } else if (item.type === "device") {
-      previewPane.innerHTML = `
-        <div class="preview-title">${escapeHtml(item.text)}</div>
+      previewPane.innerHTML = html`
+        <div class="preview-title">${item.text}</div>
         <div class="preview-meta-row">
           <div class="preview-meta-item" style="flex-direction:column; align-items:flex-start; gap:2px;">
             <span class="preview-meta-label">Device Connection:</span>
             <span>${item.meta}</span>
           </div>
         </div>
-      `;
+      `.value;
     }
   }
 
@@ -2634,12 +2643,6 @@ window.addEventListener("DOMContentLoaded", () => {
     }
     const encoded = encodeURIComponent(filePath).replace(/%2F/g, '/').replace(/%5C/g, '/');
     return `http://asset.localhost/${encoded}`;
-  }
-
-  function escapeHtml(text: string): string {
-    const div = document.createElement("div");
-    div.textContent = text;
-    return div.innerHTML;
   }
 
   async function triggerResultAction(item: any) {
