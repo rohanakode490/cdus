@@ -9,7 +9,7 @@ use tempfile::tempdir;
 use tracing::info;
 
 use cdus_agent::file_transfer::{
-    handle_incoming_transfer_with_manager, handle_outgoing_transfer, FileStream,
+    handle_incoming_transfer_with_manager, handle_outgoing_transfer, part_path, FileStream,
     FileTransferManager,
 };
 use cdus_agent::store::Store;
@@ -221,8 +221,7 @@ fn run_single_e2e_transfer(size_mb: u64, simulate_drop: bool) -> Result<(Duratio
         let _ = receiver_phase1.join();
 
         // Check that .cdus.part file exists and has ~50% bytes
-        let dest_file_path = dir2.path().join(format!("payload_{}mb.bin", size_mb));
-        let part_file_path = dest_file_path.with_extension("cdus.part");
+        let part_file_path = part_path(dir2.path(), &transfer_id);
         if !part_file_path.exists() {
             return Err(anyhow!(
                 "Expected .cdus.part file to exist after interrupted Phase 1"

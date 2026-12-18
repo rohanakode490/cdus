@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 use cdus_agent::file_transfer::{
-    handle_incoming_transfer_with_manager, handle_outgoing_transfer, FileStream,
+    handle_incoming_transfer_with_manager, handle_outgoing_transfer, part_path, FileStream,
     FileTransferManager,
 };
 use cdus_agent::store::Store;
@@ -284,7 +284,7 @@ fn test_multi_node_interrupt_and_resume() -> Result<()> {
     let _ = sender1.join();
     let _ = receiver1.join();
 
-    let part_path = dir2.path().join("resumable_file.cdus.part");
+    let part_path = part_path(dir2.path(), &transfer_id);
     assert!(
         part_path.exists(),
         ".cdus.part file must exist after severed connection"
@@ -421,7 +421,7 @@ fn test_multi_node_rejected_transfer() -> Result<()> {
 
     // Neither the final file nor any partial file should exist on the receiver
     let dest_path = dir2.path().join("rejected_file.bin");
-    let part_path = dir2.path().join("rejected_file.cdus.part");
+    let part_path = part_path(dir2.path(), &transfer_id);
     assert!(
         !dest_path.exists(),
         "Rejected transfer must not produce a destination file"

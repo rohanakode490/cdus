@@ -418,6 +418,15 @@ pub fn safe_destination_path(download_dir: &Path, file_name: &str) -> Result<Pat
     Ok(dest)
 }
 
+/// Where a transfer is written until it completes. Named after the transfer, not
+/// the file, so two transfers never share one. The ID is hashed because the peer picks it.
+pub fn part_path(download_dir: &Path, transfer_id: &str) -> PathBuf {
+    download_dir.join(format!(
+        "{}.cdus.part",
+        blake3::hash(transfer_id.as_bytes()).to_hex()
+    ))
+}
+
 pub fn cleanup_stale_transfers(db: &Store) -> Result<()> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -427,8 +436,8 @@ pub fn cleanup_stale_transfers(db: &Store) -> Result<()> {
     let stale = db.get_transfers_older_than(cutoff, &["paused", "pending"])?;
     for transfer in stale {
         info!("Cleaning up stale transfer: {}", transfer.transfer_id);
-        if !transfer.file_path.is_empty() {
-            let part_path = PathBuf::from(&transfer.file_path).with_extension("cdus.part");
+        if let Some(dir) = Path::new(&transfer.file_path).parent() {
+            let part_path = part_path(dir, &transfer.transfer_id);
             if part_path.exists() {
                 let _ = std::fs::remove_file(part_path);
             }
@@ -580,7 +589,9 @@ fn handle_incoming_transfer_inner(
     let mut missing_chunks = None;
     if accepted && !is_benchmark {
         if let Some(existing) = db.get_transfer(&transfer_id)? {
-            if existing.status == "in_progress" || existing.status == "paused" {
+            if (existing.status == "in_progress" || existing.status == "paused")
+                && part_path(&download_dir, &transfer_id).exists()
+            {
                 resume_from = existing.bytes_confirmed as u64;
                 // Query missing chunks for selective resume
                 let missing = db.get_incomplete_chunks(&transfer_id)?;
@@ -611,13 +622,13 @@ fn handle_incoming_transfer_inner(
         return Ok(());
     }
 
-    let dest_path = if is_benchmark {
+    let mut dest_path = if is_benchmark {
         PathBuf::from("/dev/null")
     } else {
         safe_destination_path(&download_dir, &req.file_name)?
     };
 
-    let part_path = dest_path.with_extension("cdus.part");
+    let part_path = part_path(&download_dir, &transfer_id);
     if !is_benchmark {
         let conn = db.state_conn.lock();
         conn.execute(
@@ -721,7 +732,21 @@ fn handle_incoming_transfer_inner(
                         let _ = fs::remove_file(&part_path);
                         break Err(anyhow!("Whole file hash mismatch"));
                     }
+                    // The name may have been taken since the transfer started: reserve a
+                    // free one before moving the file there.
+                    dest_path = loop {
+                        let dest = safe_destination_path(&download_dir, &req.file_name)?;
+                        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+                            Ok(_) => break dest,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
                     fs::rename(&part_path, &dest_path)?;
+                    db.state_conn.lock().execute(
+                        "UPDATE file_transfers SET file_path = ?1 WHERE transfer_id = ?2",
+                        (dest_path.to_string_lossy(), &transfer_id),
+                    )?;
                 }
                 db.update_transfer_status(&transfer_id, "complete")?;
                 let _ = stream.write_message(&FileMessage::Ack(ChunkAck {
@@ -1292,7 +1317,7 @@ mod tests {
         let store2 = Arc::new(Store::init(dir2.path())?);
         let transfer_id = Uuid::new_v4().to_string();
         let dest_path = dir2.path().join("resume_test.bin");
-        let part_path = dest_path.with_extension("cdus.part");
+        let part_path = part_path(dir2.path(), &transfer_id);
         let first_part = b"first part content ";
         std::fs::write(&part_path, first_part)?;
         store2.create_transfer(
@@ -1678,9 +1703,113 @@ mod tests {
             .contains("Whole file hash mismatch"));
         assert_eq!(store2.get_transfer(&transfer_id)?.unwrap().status, "failed");
         let dest_path = dir2.path().join("final_corrupt.bin");
-        let part_path = dest_path.with_extension("cdus.part");
+        let part_path = part_path(dir2.path(), &transfer_id);
         assert!(!part_path.exists());
         assert!(!dest_path.exists());
+        Ok(())
+    }
+
+    /// Runs `before_complete` just before the receiver sees the final message.
+    struct HookStream<F: FnMut()> {
+        inner: MockFileStream,
+        before_complete: F,
+    }
+
+    impl<F: FnMut()> FileStream for HookStream<F> {
+        fn write_message(&mut self, msg: &FileMessage) -> Result<()> {
+            self.inner.write_message(msg)
+        }
+        fn read_message(&mut self) -> Result<FileMessage> {
+            self.inner.read_message()
+        }
+        fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage> {
+            let msg = self.inner.read_message_timeout(timeout)?;
+            if matches!(msg, FileMessage::Complete(_)) {
+                (self.before_complete)();
+            }
+            Ok(msg)
+        }
+    }
+
+    fn receive(
+        name: &str,
+        dir2: &Path,
+        before_complete: impl FnMut() + Send + 'static,
+    ) -> Result<()> {
+        let dir1 = tempdir()?;
+        let db = tempdir()?;
+        let source = dir1.path().join(name);
+        let content = b"new content";
+        std::fs::write(&source, content)?;
+        let store1 = Arc::new(Store::init(dir1.path())?);
+        let store2 = Arc::new(Store::init(db.path())?);
+        let id = Uuid::new_v4().to_string();
+        store1.create_transfer(
+            &id,
+            "outgoing",
+            "peer-2",
+            &source.to_string_lossy(),
+            name,
+            content.len() as u64,
+            1024,
+            &blake3::hash(content).to_hex(),
+        )?;
+        let (tx1, rx1) = flume::unbounded();
+        let (tx2, rx2) = flume::unbounded();
+        let stream1 = Box::new(MockFileStream { tx: tx1, rx: rx2 });
+        let stream2 = Box::new(HookStream {
+            inner: MockFileStream { tx: tx2, rx: rx1 },
+            before_complete,
+        });
+        let (prog_tx1, _prog_rx1) = flume::unbounded();
+        let (prog_tx2, _prog_rx2) = flume::unbounded();
+        let (incoming_tx, _incoming_rx) = flume::unbounded();
+        let manager1 = Arc::new(FileTransferManager::new(store1.clone(), prog_tx1));
+        let manager2 = Arc::new(FileTransferManager::new(store2.clone(), prog_tx2));
+        let (id1, m1) = (id.clone(), manager1.clone());
+        let sender = thread::spawn(move || handle_outgoing_transfer(stream1, store1, id1, m1));
+        let (m2, dir) = (manager2.clone(), dir2.to_path_buf());
+        let receiver = thread::spawn(move || {
+            handle_incoming_transfer_with_manager(
+                stream2,
+                store2,
+                dir,
+                incoming_tx,
+                m2,
+                "peer-1".to_string(),
+            )
+        });
+        wait_and_handle_decision(&manager2, &id, true);
+        receiver.join().unwrap()?;
+        sender.join().unwrap()
+    }
+
+    #[test]
+    fn test_another_transfers_partial_file_is_left_alone() -> Result<()> {
+        let dir = tempdir()?;
+        // What an unfinished "a.pdf" used to leave behind.
+        let other = dir.path().join("a.cdus.part");
+        std::fs::write(&other, b"a different file, still arriving")?;
+
+        receive("a.txt", dir.path(), || {})?;
+
+        assert_eq!(std::fs::read(dir.path().join("a.txt"))?, b"new content");
+        assert_eq!(std::fs::read(other)?, b"a different file, still arriving");
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_that_appears_during_transfer_is_not_overwritten() -> Result<()> {
+        let dir = tempdir()?;
+        let taken = dir.path().join("a.txt");
+        let taken2 = taken.clone();
+
+        receive("a.txt", dir.path(), move || {
+            std::fs::write(&taken2, b"finished first").unwrap()
+        })?;
+
+        assert_eq!(std::fs::read(taken)?, b"finished first");
+        assert_eq!(std::fs::read(dir.path().join("a (1).txt"))?, b"new content");
         Ok(())
     }
 
@@ -1745,7 +1874,7 @@ mod tests {
             "declined"
         );
         let dest_path = dir2.path().join("decline_test.bin");
-        let part_path = dest_path.with_extension("cdus.part");
+        let part_path = part_path(dir2.path(), &transfer_id);
         assert!(!part_path.exists());
         assert!(!dest_path.exists());
         Ok(())
@@ -1874,7 +2003,7 @@ mod tests {
 
         // Create dummy .part file in temp dir
         let real_path = dir.path().join("stale.txt");
-        let real_part_path = real_path.with_extension("cdus.part");
+        let real_part_path = part_path(dir.path(), &transfer_id);
         std::fs::write(&real_part_path, "partial data")?;
 
         {
