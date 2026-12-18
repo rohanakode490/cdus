@@ -1,3 +1,6 @@
+// `derive(NetworkBehaviour)` emits a call that can never run. An allow on the struct
+// does not reach the generated impls, so it covers the file.
+#![allow(unreachable_code)]
 use crate::file_transfer::FileTransferManager;
 use crate::store::Store;
 use anyhow::Result;
