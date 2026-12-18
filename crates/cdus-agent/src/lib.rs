@@ -10,6 +10,8 @@ pub mod utils;
 
 #[cfg(test)]
 pub mod integration_tests;
+#[cfg(test)]
+mod pairing_trust_tests;
 
 use cdus_common::{IpcMessage, SyncMessage};
 use flume::{Receiver, Sender};

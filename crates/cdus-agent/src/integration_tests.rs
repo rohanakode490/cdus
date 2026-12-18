@@ -1129,7 +1129,10 @@ mod tests {
         ));
 
         // 1. Manually establish pairing on Device 1 ONLY (Asymmetrical)
-        store1.add_paired_device(&id2, "Device 2", None).unwrap();
+        let key2 = store2.get_local_static_key().unwrap();
+        store1
+            .add_paired_device(&id2, "Device 2", Some(&key2))
+            .unwrap();
         // Device 2 does NOT have Device 1 in its store.
 
         // 2. Start listener on Device 2

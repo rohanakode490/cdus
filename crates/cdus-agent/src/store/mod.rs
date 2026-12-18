@@ -36,6 +36,17 @@ pub struct PairedDeviceRecord {
     pub static_key: Option<Vec<u8>>,
 }
 
+/// Whether a handshake that claims a node ID may skip PIN confirmation.
+#[derive(Debug, PartialEq)]
+pub enum PeerTrust {
+    /// Paired, and the peer holds the key saved at pairing time.
+    Trusted,
+    /// Not paired, or paired without a saved key: the user must confirm.
+    Unknown,
+    /// Paired under a different key: reject.
+    KeyMismatch,
+}
+
 pub fn format_byte_size(total_bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * 1024;
@@ -1739,6 +1750,16 @@ impl Store {
             }
         }
         None
+    }
+
+    /// Node IDs are public, so only the key proves who is connecting.
+    pub fn peer_trust(&self, node_id: &str, remote_static: Option<&[u8]>) -> Result<PeerTrust> {
+        let saved = self.get_paired_device(node_id)?.and_then(|d| d.static_key);
+        Ok(match (saved, remote_static) {
+            (Some(saved), Some(key)) if saved == key => PeerTrust::Trusted,
+            (Some(_), Some(_)) => PeerTrust::KeyMismatch,
+            _ => PeerTrust::Unknown,
+        })
     }
 
     pub fn is_device_paired(&self, node_id: &str) -> Result<bool> {

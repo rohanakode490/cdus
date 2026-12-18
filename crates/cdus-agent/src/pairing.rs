@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::store::{PeerTrust, Store};
 use anyhow::Result;
 use cdus_common::{IpcMessage, SyncMessage, TransportType};
 use flume::Sender;
@@ -335,6 +335,18 @@ impl PairingManager {
                         }
                     }
 
+                    // Relay candidates are keyed by source_uuid, so the two must agree.
+                    if remote_node_id != source_uuid {
+                        return Err(anyhow::anyhow!("Relay peer claims another node ID"));
+                    }
+                    // XX has not revealed the initiator's key yet, so it is never trusted here.
+                    let trust = self
+                        .store
+                        .peer_trust(&remote_node_id, noise.get_remote_static())?;
+                    if trust == PeerTrust::KeyMismatch {
+                        return Err(anyhow::anyhow!("Key mismatch for {}", remote_node_id));
+                    }
+
                     // Stale pairing check
                     if let Some(HandshakeIntent::Reconnect) = initiator_payload_opt
                         .as_ref()
@@ -367,7 +379,7 @@ impl PairingManager {
                             .into_iter()
                             .map(|a| a.to_string())
                             .collect(),
-                        oob_secret: self.active_oob_secret.lock().clone(),
+                        oob_secret: None,
                         intent: Some(if use_ik {
                             HandshakeIntent::Reconnect
                         } else {
@@ -399,8 +411,7 @@ impl PairingManager {
                                 pin = derive_pin(h);
                             }
 
-                            let is_paired =
-                                self.store.is_device_paired(&source_uuid).unwrap_or(false);
+                            let trusted = trust == PeerTrust::Trusted;
                             let has_active_oob = self.active_oob_secret.lock().is_some();
 
                             *ap = Some(ActivePairingState {
@@ -408,21 +419,11 @@ impl PairingManager {
                                 is_initiator: false,
                                 remote_id: remote_node_id.clone(),
                                 remote_label: initiator_label.clone(),
-                                confirmed: Arc::new(Mutex::new(None)),
+                                confirmed: Arc::new(Mutex::new(trusted.then_some(true))),
                                 handshake: Arc::new(Mutex::new(Some(noise))),
-                                silent: is_paired || use_ik || has_active_oob,
-                                is_reconnect: is_paired || use_ik,
+                                silent: trusted || has_active_oob,
+                                is_reconnect: trusted,
                             });
-
-                            if is_paired || use_ik {
-                                info!(
-                                    "Auto-confirming relay pairing for known/IK device: {}",
-                                    remote_node_id
-                                );
-                                if let Some(ref state) = *ap {
-                                    *state.confirmed.lock() = Some(true);
-                                }
-                            }
 
                             // Start monitoring for confirmation
                             self.monitor_relay_pairing(remote_node_id);
@@ -479,6 +480,17 @@ impl PairingManager {
                                     }
                                 }
 
+                                if remote_node_id != source_uuid
+                                    || self
+                                        .store
+                                        .peer_trust(&remote_node_id, noise.get_remote_static())?
+                                        == PeerTrust::KeyMismatch
+                                {
+                                    drop(handshake_lock);
+                                    *ap = None;
+                                    return Err(anyhow::anyhow!("Untrusted relay peer"));
+                                }
+
                                 info!(
                                     "Relay pairing with {} ({}) successful. PIN: {}",
                                     remote_label, remote_node_id, state.pin
@@ -496,6 +508,16 @@ impl PairingManager {
                                     })?;
                                 let remote_node_id = payload.node_id;
                                 let remote_label = payload.label;
+
+                                let trust = self
+                                    .store
+                                    .peer_trust(&remote_node_id, noise.get_remote_static())?;
+                                if remote_node_id != source_uuid || trust == PeerTrust::KeyMismatch
+                                {
+                                    drop(handshake_lock);
+                                    *ap = None;
+                                    return Err(anyhow::anyhow!("Untrusted relay peer"));
+                                }
 
                                 // Stale pairing check
                                 if let Some(HandshakeIntent::Reconnect) = payload.intent {
@@ -553,8 +575,8 @@ impl PairingManager {
                                     *active = None;
                                 }
 
-                                // Auto-confirm if already paired
-                                if let Ok(true) = self.store.is_device_paired(&state.remote_id) {
+                                // Auto-confirm a paired device that proved its key
+                                if trust == PeerTrust::Trusted {
                                     info!("Device {} is already paired. Auto-confirming relay pairing.", state.remote_id);
                                     let mut conf = state.confirmed.lock();
                                     *conf = Some(true);
@@ -580,6 +602,16 @@ impl PairingManager {
                                             self.libp2p_manager.inject_address(peer_id, addr);
                                         }
                                     }
+                                }
+
+                                let trust = self
+                                    .store
+                                    .peer_trust(&remote_node_id, noise.get_remote_static())?;
+                                if remote_node_id != source_uuid || trust == PeerTrust::KeyMismatch
+                                {
+                                    drop(handshake_lock);
+                                    *ap = None;
+                                    return Err(anyhow::anyhow!("Untrusted relay peer"));
                                 }
 
                                 info!(
@@ -648,10 +680,8 @@ impl PairingManager {
                                                 state.remote_label, state.remote_id, state.pin
                                             );
 
-                                            // Auto-confirm if already paired
-                                            if let Ok(true) =
-                                                self.store.is_device_paired(&state.remote_id)
-                                            {
+                                            // Auto-confirm a paired device that proved its key
+                                            if trust == PeerTrust::Trusted {
                                                 info!("Device {} is already paired. Auto-confirming relay pairing.", state.remote_id);
                                                 let mut conf = state.confirmed.lock();
                                                 *conf = Some(true);
@@ -1060,9 +1090,9 @@ impl PairingManager {
                     is_initiator: true,
                     remote_id: target_uuid.clone(),
                     remote_label: "Known Device".to_string(),
-                    confirmed: Arc::new(Mutex::new(Some(true))), // Auto-confirmed
+                    confirmed: Arc::new(Mutex::new(use_ik.then_some(true))),
                     handshake: Arc::new(Mutex::new(Some(noise))),
-                    silent: true,
+                    silent: use_ik,
                     is_reconnect: true,
                 });
 
@@ -1819,7 +1849,7 @@ fn handle_incoming_connection_inner(
             .into_iter()
             .map(|a| a.to_string())
             .collect(),
-        oob_secret: active_oob_secret.lock().clone(),
+        oob_secret: None,
         intent: None, // Responder doesn't need to send intent
     };
     let self_payload_bytes = serde_json::to_vec(&self_payload).map_err(|e| anyhow::anyhow!(e))?;
@@ -1942,7 +1972,12 @@ fn handle_incoming_connection_inner(
         .into_transport_mode()
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let is_paired = store.is_device_paired(&remote_node_id)?;
+    let trust = store.peer_trust(&remote_node_id, remote_static.as_deref())?;
+    if trust == PeerTrust::KeyMismatch {
+        warn!("Rejecting {}: key does not match pairing.", remote_node_id);
+        return Err(anyhow::anyhow!("Key mismatch"));
+    }
+    let is_paired = trust == PeerTrust::Trusted;
 
     // Stale pairing check
     if let Some(HandshakeIntent::Reconnect) = initiator_intent {
@@ -1964,7 +1999,7 @@ fn handle_incoming_connection_inner(
             remote_node_id,
             if use_ik { "IK" } else { "XX" }
         );
-        // Even if already paired, update the static key if we just got a new one
+        // Refresh the label
         let _ =
             store.add_paired_device(&remote_node_id, &initiator_label, remote_static.as_deref());
     } else {
@@ -2380,14 +2415,19 @@ fn handle_outgoing_connection_inner(
             .into_transport_mode()
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let is_paired = store.is_device_paired(&remote_node_id)?;
+        let trust = store.peer_trust(&remote_node_id, remote_static.as_deref())?;
+        if trust == PeerTrust::KeyMismatch {
+            warn!("Rejecting {}: key does not match pairing.", remote_node_id);
+            return Err(anyhow::anyhow!("Key mismatch"));
+        }
+        let is_paired = trust == PeerTrust::Trusted;
 
         if is_paired {
             info!(
                 "Connecting to trusted device {} ({}) for sync.",
                 responder_label, remote_node_id
             );
-            // Even if already paired, update the static key if we just got a new one
+            // Refresh the label
             let _ = store.add_paired_device(
                 &remote_node_id,
                 &responder_label,
