@@ -18,6 +18,12 @@ use crate::turn_manager::{TurnConnection, TurnManager};
 use libp2p::Multiaddr;
 use serde::{Deserialize, Serialize};
 
+/// (node ID, secret, label, port, IPs, static key)
+pub type ParsedQr = (String, String, String, u16, Vec<String>, Vec<u8>);
+
+/// What a scanned QR code promised: (node ID, one-time secret, static key).
+type ScannedQr = Arc<Mutex<Option<(String, String, Vec<u8>)>>>;
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum RelaySignal {
     Noise(Vec<u8>),
@@ -145,7 +151,7 @@ pub struct PairingManager {
     pub libp2p_manager: Arc<Libp2pManager>,
     pending_turn_sessions: Mutex<HashMap<String, TurnConnection>>,
     active_oob_secret: Arc<Mutex<Option<String>>>,
-    target_oob_secret: Arc<Mutex<Option<(String, String)>>>, // (node_id, secret)
+    target_oob_secret: ScannedQr,
     manually_disconnected: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -659,17 +665,25 @@ impl PairingManager {
 
                                 let mut oob_secret = None;
                                 {
-                                    let target = self.target_oob_secret.lock();
-                                    if let Some((ref node_id, ref secret)) = *target {
-                                        if node_id == &state.remote_id {
+                                    let target = self.target_oob_secret.lock().clone();
+                                    if let Some((node_id, secret, key)) = target {
+                                        if node_id == state.remote_id {
+                                            if noise.get_remote_static() != Some(key.as_slice()) {
+                                                drop(handshake_lock);
+                                                *ap = None;
+                                                return Err(anyhow::anyhow!(
+                                                    "Key differs from the scanned QR code"
+                                                ));
+                                            }
                                             info!(
                                                 "Using OOB secret for relay pairing with {}",
                                                 state.remote_id
                                             );
-                                            oob_secret = Some(secret.clone());
+                                            oob_secret = Some(secret);
                                         }
                                     }
                                 }
+                                let matches_qr = oob_secret.is_some();
 
                                 let self_label = self
                                     .store
@@ -717,7 +731,7 @@ impl PairingManager {
                                             );
 
                                             // Auto-confirm a paired device that proved its key
-                                            if trust == PeerTrust::Trusted {
+                                            if trust == PeerTrust::Trusted || matches_qr {
                                                 info!("Device {} is already paired. Auto-confirming relay pairing.", state.remote_id);
                                                 let mut conf = state.confirmed.lock();
                                                 *conf = Some(true);
@@ -1014,7 +1028,7 @@ impl PairingManager {
                     .target_oob_secret
                     .lock()
                     .as_ref()
-                    .map(|(id, _)| id == &target_uuid)
+                    .map(|(id, _, _)| id == &target_uuid)
                     .unwrap_or(false);
 
                 *ap = Some(ActivePairingState {
@@ -1030,7 +1044,7 @@ impl PairingManager {
                     sas_hash: Vec::new(),
                 });
 
-                if use_ik || has_oob {
+                if use_ik {
                     info!(
                         "Auto-confirming outgoing relay pairing for device: {}",
                         target_uuid
@@ -1338,8 +1352,9 @@ impl PairingManager {
         }
 
         let payload = format!(
-            "cdus://pair?v=1&id={}&s={}&l={}&p={}&a={}",
+            "cdus://pair?v=1&id={}&k={}&s={}&l={}&p={}&a={}",
             self.node_id,
+            hex::encode(local_static_key(&self.private_key)?),
             secret,
             urlencoding::encode(&label),
             self.port,
@@ -1348,14 +1363,11 @@ impl PairingManager {
         Ok(payload)
     }
 
-    pub fn set_target_oob_secret(&self, node_id: String, secret: String) {
-        *self.target_oob_secret.lock() = Some((node_id, secret));
+    pub fn set_target_oob_secret(&self, node_id: String, secret: String, key: Vec<u8>) {
+        *self.target_oob_secret.lock() = Some((node_id, secret, key));
     }
 
-    pub fn parse_qr_payload(
-        &self,
-        payload: &str,
-    ) -> Result<(String, String, String, u16, Vec<String>)> {
+    pub fn parse_qr_payload(&self, payload: &str) -> Result<ParsedQr> {
         let url = url::Url::parse(payload).map_err(|_| anyhow::anyhow!("Invalid QR format"))?;
         if url.scheme() != "cdus" {
             return Err(anyhow::anyhow!("Not a CDUS pairing QR"));
@@ -1372,11 +1384,13 @@ impl PairingManager {
         let mut label = String::new();
         let mut port = 5200;
         let mut ips = Vec::new();
+        let mut static_key = Vec::new();
 
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "id" => node_id = value.into_owned(),
                 "s" => secret = value.into_owned(),
+                "k" => static_key = hex::decode(value.as_ref()).unwrap_or_default(),
                 "l" => label = value.into_owned(),
                 "p" => port = value.parse().unwrap_or(5200),
                 "a" => {
@@ -1394,12 +1408,18 @@ impl PairingManager {
             return Err(anyhow::anyhow!("Missing required fields in QR"));
         }
 
-        Ok((node_id, secret, label, port, ips))
+        if static_key.len() != 32 {
+            return Err(anyhow::anyhow!(
+                "QR code has no device key. Update the app that shows it."
+            ));
+        }
+
+        Ok((node_id, secret, label, port, ips, static_key))
     }
 
     pub fn pair_with_qr(&self, payload: String) -> Result<()> {
         info!("Processing scanned QR payload");
-        let (node_id, secret, label, _port, _ips) = self.parse_qr_payload(&payload)?;
+        let (node_id, secret, label, _port, _ips, key) = self.parse_qr_payload(&payload)?;
 
         if self.store.is_device_revoked(&self.node_id).unwrap_or(false) {
             return Err(anyhow::anyhow!("Local device is revoked/locked out"));
@@ -1420,7 +1440,7 @@ impl PairingManager {
         }
 
         info!("Scanned QR for new device: {} ({})", label, node_id);
-        *self.target_oob_secret.lock() = Some((node_id.clone(), secret));
+        self.set_target_oob_secret(node_id.clone(), secret, key);
 
         // Start pairing attempt
         self.initiate_remote_pairing(node_id);
@@ -1779,7 +1799,7 @@ fn handle_incoming_connection(
     sync_manager: Arc<SyncManager>,
     libp2p_manager: Arc<Libp2pManager>,
     active_oob_secret: Arc<Mutex<Option<String>>>,
-    target_oob_secret: Arc<Mutex<Option<(String, String)>>>,
+    target_oob_secret: ScannedQr,
 ) -> Result<()> {
     let res = handle_incoming_connection_inner(
         stream,
@@ -1819,7 +1839,7 @@ fn handle_incoming_connection_inner(
     sync_manager: Arc<SyncManager>,
     libp2p_manager: Arc<Libp2pManager>,
     active_oob_secret: Arc<Mutex<Option<String>>>,
-    _target_oob_secret: Arc<Mutex<Option<(String, String)>>>,
+    _target_oob_secret: ScannedQr,
 ) -> Result<()> {
     info!("Upgrading incoming connection to WebSocket");
     let mut ws = accept(stream)?;
@@ -2251,7 +2271,7 @@ fn handle_outgoing_connection(
     sync_manager: Arc<SyncManager>,
     libp2p_manager: Arc<Libp2pManager>,
     active_oob_secret: Arc<Mutex<Option<String>>>,
-    target_oob_secret: Arc<Mutex<Option<(String, String)>>>,
+    target_oob_secret: ScannedQr,
     target_node_id: Option<String>,
 ) -> Result<()> {
     let res = handle_outgoing_connection_inner(
@@ -2292,7 +2312,7 @@ fn handle_outgoing_connection_inner(
     sync_manager: Arc<SyncManager>,
     libp2p_manager: Arc<Libp2pManager>,
     _active_oob_secret: Arc<Mutex<Option<String>>>,
-    target_oob_secret: Arc<Mutex<Option<(String, String)>>>,
+    target_oob_secret: ScannedQr,
     target_node_id: Option<String>,
 ) -> Result<()> {
     info!("Initiating outgoing Noise connection over WebSocket");
@@ -2392,6 +2412,7 @@ fn handle_outgoing_connection_inner(
 
         let sas_hash = noise.get_handshake_hash().to_vec();
         let mut responder_label = "Unknown Device".to_string();
+        let asked_for = target_node_id.clone();
         let mut remote_node_id = target_node_id.unwrap_or_default();
 
         if payload_len > 0 {
@@ -2428,7 +2449,13 @@ fn handle_outgoing_connection_inner(
         let mut oob_secret = None;
         {
             let mut target = target_oob_secret.lock();
-            if let Some((ref node_id, ref secret)) = *target {
+            if let Some((ref node_id, ref secret, ref key)) = *target {
+                // Keep the scan on failure, so a later attempt is checked too.
+                if (node_id == &remote_node_id || asked_for.as_ref() == Some(node_id))
+                    && noise.get_remote_static() != Some(key.as_slice())
+                {
+                    return Err(anyhow::anyhow!("Key differs from the scanned QR code"));
+                }
                 if node_id == &remote_node_id {
                     info!("Using OOB secret for pairing with {}", remote_node_id);
                     oob_secret = Some(secret.clone());

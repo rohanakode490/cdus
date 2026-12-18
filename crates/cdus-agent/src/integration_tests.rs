@@ -1041,7 +1041,11 @@ mod tests {
             .unwrap();
 
         // 2. Scan a QR for that device
-        let payload = format!("cdus://pair?id={}&s=secret&l=Remote", remote_id);
+        let payload = format!(
+            "cdus://pair?id={}&k={}&s=secret&l=Remote",
+            remote_id,
+            "00".repeat(32)
+        );
         let result = pm.pair_with_qr(payload);
 
         // 3. Verify result is Ok and IPC message is sent

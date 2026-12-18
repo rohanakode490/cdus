@@ -1291,7 +1291,7 @@ pub fn pair_with_qr(payload: String) {
 
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
         match pm.parse_qr_payload(&payload) {
-            Ok((node_id, secret, label, port, ips)) => {
+            Ok((node_id, secret, label, port, ips, key)) => {
                 if pm.is_device_paired(&node_id) {
                     if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
                         let _ = tx.send(IpcMessage::AlreadyPaired { node_id, label });
@@ -1300,7 +1300,7 @@ pub fn pair_with_qr(payload: String) {
                 }
 
                 info!("FFI: Scanned QR for {} ({}). IPs: {:?}, Port: {}. Setting OOB secret and attempting direct pairing.", label, node_id, ips, port);
-                pm.set_target_oob_secret(node_id.clone(), secret);
+                pm.set_target_oob_secret(node_id.clone(), secret, key);
 
                 // Pre-populate PEER_MAP with data from QR to bypass mDNS discovery delay
                 {

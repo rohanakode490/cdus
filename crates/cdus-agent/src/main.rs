@@ -760,7 +760,7 @@ fn main() {
                                         }
                                         IpcMessage::PairWithQr { payload } => {
                                             match pm_clone.parse_qr_payload(&payload) {
-                                                Ok((node_id, secret, label, port, ips)) => {
+                                                Ok((node_id, secret, label, port, ips, key)) => {
                                                     if pm_clone.is_device_paired(&node_id) {
                                                         let _ = stream.write_all(
                                                             &serde_json::to_vec(&IpcMessage::Log(
@@ -775,6 +775,7 @@ fn main() {
                                                     pm_clone.set_target_oob_secret(
                                                         node_id.clone(),
                                                         secret,
+                                                        key,
                                                     );
 
                                                     // Pre-populate peer_map with data from QR

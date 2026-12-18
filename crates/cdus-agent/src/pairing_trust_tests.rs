@@ -340,3 +340,66 @@ fn honest_relay_pairing_shows_the_same_pin_on_both_sides() {
     assert_eq!(pin.len(), 4);
     assert_eq!(shown_pin(&b), Some(pin));
 }
+
+// Scanning a QR code must pin the device that displayed it: whoever answers
+// under its ID (a relay, or a spoofed mDNS entry) must get nothing.
+
+fn forward(from: &Node, to: &Node) {
+    let msg = from.relay_out.recv_timeout(Duration::from_secs(2)).unwrap();
+    let bytes = general_purpose::STANDARD.decode(msg.payload).unwrap();
+    to.pm.handle_relay_message(from.id.clone(), bytes);
+}
+
+#[test]
+fn qr_scan_over_the_relay_rejects_an_impostor() {
+    let scanner = node(6011, None);
+    let shown = node(6012, None);
+    let impostor = node(6013, Some(&shown.id));
+    let qr = shown.pm.generate_qr_payload().unwrap();
+
+    scanner.pm.pair_with_qr(qr).unwrap();
+    forward(&scanner, &impostor);
+    forward(&impostor, &scanner);
+
+    assert!(!confirmed(&scanner));
+    assert!(
+        scanner.relay_out.try_recv().is_err(),
+        "sent the QR secret on"
+    );
+}
+
+#[test]
+fn qr_scan_over_the_relay_confirms_the_real_device_on_both_sides() {
+    let scanner = node(6021, None);
+    let shown = node(6022, None);
+    let qr = shown.pm.generate_qr_payload().unwrap();
+
+    scanner.pm.pair_with_qr(qr).unwrap();
+    forward(&scanner, &shown);
+    forward(&shown, &scanner);
+    assert!(confirmed(&scanner));
+    forward(&scanner, &shown);
+    assert!(confirmed(&shown));
+}
+
+#[test]
+fn qr_scan_over_wifi_rejects_an_impostor() {
+    let scanner = node(6031, None);
+    let shown = node(6032, None);
+    let impostor = node(6033, Some(&shown.id));
+    let listener = Arc::clone(&impostor.pm);
+    thread::spawn(move || listener.start_listener());
+    thread::sleep(Duration::from_millis(100));
+
+    scanner
+        .pm
+        .pair_with_qr(shown.pm.generate_qr_payload().unwrap())
+        .unwrap();
+    *scanner.pairing.lock() = None; // drop the relay attempt
+    scanner
+        .pm
+        .initiate_pairing("127.0.0.1:6033".parse().unwrap(), Some(shown.id.clone()));
+    thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(shown_pin(&scanner), None);
+}
