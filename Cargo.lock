@@ -1010,7 +1010,6 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cdus-common",
- "chacha20poly1305",
  "clap",
  "directories",
  "ed25519-dalek",

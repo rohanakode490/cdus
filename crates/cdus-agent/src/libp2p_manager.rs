@@ -376,7 +376,6 @@ impl Libp2pManager {
                                         stream,
                                         &runtime_handle,
                                     );
-                                    let session_key = crate::file_transfer::derive_peer_session_key(&store_clone, &peer_str);
 
                                      let download_dir = if let Some(custom) = download_dir_custom_clone {
                                          custom
@@ -401,7 +400,6 @@ impl Libp2pManager {
                                     if let Err(e) = crate::file_transfer::handle_incoming_transfer_with_manager(
                                         Box::new(wrapped_stream),
                                         store_clone,
-                                        session_key,
                                         download_dir,
                                         p_tx,
                                         tm_clone,

@@ -5,10 +5,6 @@ use cdus_common::{
     ChunkAck, ChunkFrame, FileMessage, ProgressEvent, TransferAcceptance, TransferComplete,
     TransferError, TransferRequest,
 };
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Key, Nonce,
-};
 use flume::{Receiver, Sender};
 use futures::{AsyncReadExt, AsyncWriteExt};
 use parking_lot::Mutex;
@@ -29,54 +25,6 @@ pub struct ChunkMeta {
     pub index: u32,
     pub offset: u64,
     pub length: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SessionKey(pub [u8; 32]);
-
-/// Derives a deterministic 32-byte symmetric session key for a peer pair.
-///
-/// Canonicalizes the local and peer identities in lexicographical order,
-/// incorporates both peers' static Noise public keys (ordered by peer identity),
-/// and applies BLAKE3 key derivation to produce an identical key on both sides.
-pub fn derive_peer_session_key(store: &Store, peer_node_id: &str) -> SessionKey {
-    let local_node_id = store
-        .get_state("node_id")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let local_static_key = store.get_local_static_key();
-    let remote_static_key = store
-        .get_paired_device(peer_node_id)
-        .ok()
-        .flatten()
-        .and_then(|d| d.static_key);
-
-    let mut hasher = blake3::Hasher::new_derive_key("cdus-v1-file-transfer-session-key");
-
-    if local_node_id.as_str() <= peer_node_id {
-        hasher.update(local_node_id.as_bytes());
-        if let Some(ref k) = local_static_key {
-            hasher.update(k);
-        }
-        hasher.update(peer_node_id.as_bytes());
-        if let Some(ref k) = remote_static_key {
-            hasher.update(k);
-        }
-    } else {
-        hasher.update(peer_node_id.as_bytes());
-        if let Some(ref k) = remote_static_key {
-            hasher.update(k);
-        }
-        hasher.update(local_node_id.as_bytes());
-        if let Some(ref k) = local_static_key {
-            hasher.update(k);
-        }
-    }
-
-    let mut output = [0u8; 32];
-    hasher.finalize_xof().fill(&mut output);
-    SessionKey(output)
 }
 
 pub const MAX_TIMEOUT_RETRIES: u32 = 12; // 12 * 5s = 60s total timeout for inactivity
@@ -265,39 +213,6 @@ impl FileTransferManager {
                 self.simulate_crash(transfer_id);
             }
         }
-    }
-}
-
-impl SessionKey {
-    pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let key = Key::from_slice(&self.0);
-        let cipher = ChaCha20Poly1305::new(key);
-
-        let mut nonce_bytes = [0u8; 12];
-        rand::Rng::fill(&mut rand::thread_rng(), &mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let ciphertext = cipher
-            .encrypt(nonce, data)
-            .map_err(|e| anyhow!("Encryption failed: {}", e))?;
-
-        let mut result = nonce_bytes.to_vec();
-        result.extend(ciphertext);
-        Ok(result)
-    }
-
-    pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        if data.len() < 12 {
-            return Err(anyhow!("Data too short for decryption"));
-        }
-        let (nonce_bytes, ciphertext) = data.split_at(12);
-        let key = Key::from_slice(&self.0);
-        let cipher = ChaCha20Poly1305::new(key);
-        let nonce = Nonce::from_slice(nonce_bytes);
-
-        cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| anyhow!("Decryption failed: {}", e))
     }
 }
 
@@ -526,7 +441,6 @@ pub fn cleanup_stale_transfers(db: &Store) -> Result<()> {
 pub fn handle_incoming_transfer_with_manager(
     stream: Box<dyn FileStream>,
     db: Arc<Store>,
-    session_key: SessionKey,
     download_dir: PathBuf,
     _progress_tx: Sender<ProgressEvent>,
     manager: Arc<FileTransferManager>,
@@ -540,7 +454,6 @@ pub fn handle_incoming_transfer_with_manager(
     let res = handle_incoming_transfer_inner(
         &mut *stream,
         Arc::clone(&db),
-        session_key,
         download_dir,
         Arc::clone(&manager),
         &peer_id,
@@ -568,7 +481,6 @@ fn generate_benchmark_chunk(index: u32, length: u32) -> Vec<u8> {
 fn handle_incoming_transfer_inner(
     stream: &mut dyn FileStream,
     db: Arc<Store>,
-    session_key: SessionKey,
     download_dir: PathBuf,
     manager: Arc<FileTransferManager>,
     peer_id: &str,
@@ -757,13 +669,7 @@ fn handle_incoming_transfer_inner(
         match stream.read_message_timeout(Duration::from_secs(5)) {
             Ok(FileMessage::Chunk(chunk)) => {
                 timeout_count = 0;
-                let plaintext = match session_key.decrypt(&chunk.data) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        error!("Decryption failed for {}: {}", transfer_id, e);
-                        break Err(e);
-                    }
-                };
+                let plaintext = chunk.data;
                 let computed_hash = blake3::hash(&plaintext).to_hex().to_string();
                 if computed_hash != chunk.chunk_hash {
                     let _ = stream.write_message(&FileMessage::Error(TransferError {
@@ -894,7 +800,6 @@ pub fn handle_outgoing_transfer(
     mut stream: Box<dyn FileStream>,
     db: Arc<Store>,
     transfer_id: String,
-    session_key: SessionKey,
     manager: Arc<FileTransferManager>,
 ) -> Result<()> {
     info!("handle_outgoing_transfer started for {}", transfer_id);
@@ -903,7 +808,6 @@ pub fn handle_outgoing_transfer(
         &mut *stream,
         Arc::clone(&db),
         transfer_id.clone(),
-        session_key,
         Arc::clone(&manager),
         cancel_rx,
         crash_rx,
@@ -933,7 +837,6 @@ fn handle_outgoing_transfer_inner(
     stream: &mut dyn FileStream,
     db: Arc<Store>,
     transfer_id: String,
-    session_key: SessionKey,
     manager: Arc<FileTransferManager>,
     cancel_rx: Receiver<()>,
     crash_rx: Receiver<()>,
@@ -1099,12 +1002,11 @@ fn handle_outgoing_transfer_inner(
         };
 
         let chunk_hash = blake3::hash(&chunk_data).to_hex().to_string();
-        let encrypted = session_key.encrypt(&chunk_data)?;
         stream.write_message(&FileMessage::Chunk(ChunkFrame {
             transfer_id: transfer_id.clone(),
             chunk_index: chunk_meta.index,
             byte_offset: chunk_meta.offset,
-            data: encrypted,
+            data: chunk_data,
             chunk_hash,
         }))?;
         pending_acks += 1;
@@ -1284,13 +1186,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1299,7 +1195,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1359,13 +1254,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1374,7 +1263,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1441,13 +1329,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1456,7 +1338,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1549,13 +1430,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
 
         let store2_c = Arc::clone(&store2);
@@ -1565,7 +1440,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1596,13 +1470,7 @@ mod tests {
         let store1_c2 = Arc::clone(&store1);
         let manager1_c2 = Arc::clone(&manager1);
         let sender_thread2 = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream3,
-                store1_c2,
-                t_id_clone2,
-                SessionKey([0u8; 32]),
-                manager1_c2,
-            )
+            handle_outgoing_transfer(stream3, store1_c2, t_id_clone2, manager1_c2)
         });
 
         let store2_c2 = Arc::clone(&store2);
@@ -1612,7 +1480,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream4,
                 store2_c2,
-                SessionKey([0u8; 32]),
                 download_dir2,
                 flume::unbounded().0,
                 manager2_c2,
@@ -1699,13 +1566,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1714,7 +1575,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1793,13 +1653,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1808,7 +1662,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1863,13 +1716,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_c = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_c,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_c)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_c = Arc::clone(&manager2);
@@ -1878,7 +1725,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_c,
@@ -1940,13 +1786,7 @@ mod tests {
         let store1_c = Arc::clone(&store1);
         let manager1_clone = Arc::clone(&manager1);
         let sender_thread = thread::spawn(move || {
-            handle_outgoing_transfer(
-                stream1,
-                store1_c,
-                t_id_clone,
-                SessionKey([0u8; 32]),
-                manager1_clone,
-            )
+            handle_outgoing_transfer(stream1, store1_c, t_id_clone, manager1_clone)
         });
         let store2_c = Arc::clone(&store2);
         let manager2_clone = Arc::clone(&manager2);
@@ -1955,7 +1795,6 @@ mod tests {
             handle_incoming_transfer_with_manager(
                 stream2,
                 store2_c,
-                SessionKey([0u8; 32]),
                 download_dir,
                 flume::unbounded().0,
                 manager2_clone,
@@ -2097,13 +1936,7 @@ mod tests {
                 let s_store = Arc::clone(&store_c);
                 let s_manager = Arc::clone(&manager_c);
                 let sender = thread::spawn(move || {
-                    handle_outgoing_transfer(
-                        stream1,
-                        s_store,
-                        s_id,
-                        SessionKey([0u8; 32]),
-                        s_manager,
-                    )
+                    handle_outgoing_transfer(stream1, s_store, s_id, s_manager)
                 });
 
                 let r_store = Arc::clone(&store_c);
@@ -2113,7 +1946,6 @@ mod tests {
                     handle_incoming_transfer_with_manager(
                         stream2,
                         r_store,
-                        SessionKey([0u8; 32]),
                         r_dir,
                         flume::unbounded().0,
                         r_manager,
@@ -2222,53 +2054,6 @@ mod tests {
         File::create(dir.path().join("test.txt"))?;
         let path2 = safe_destination_path(dir.path(), "test.txt")?;
         assert_eq!(path2.file_name().unwrap().to_str().unwrap(), "test (1).txt");
-        Ok(())
-    }
-
-    #[test]
-    fn test_crypto_roundtrip() -> Result<()> {
-        let key = SessionKey([0u8; 32]);
-        let data = b"secret data";
-        let encrypted = key.encrypt(data)?;
-        let decrypted = key.decrypt(&encrypted)?;
-        assert_eq!(data, &decrypted[..]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_derive_peer_session_key_reciprocal() -> Result<()> {
-        let dir1 = tempdir()?;
-        let store1 = Arc::new(Store::init(dir1.path())?);
-        let (id1, _) = store1
-            .get_or_create_identity(dir1.path())
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        let key1 = store1.get_local_static_key().expect("local key 1");
-
-        let dir2 = tempdir()?;
-        let store2 = Arc::new(Store::init(dir2.path())?);
-        let (id2, _) = store2
-            .get_or_create_identity(dir2.path())
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        let key2 = store2.get_local_static_key().expect("local key 2");
-
-        // Pair 1 with 2, and 2 with 1
-        store1.add_paired_device(&id2, "Device 2", Some(&key2))?;
-        store2.add_paired_device(&id1, "Device 1", Some(&key1))?;
-
-        // Derive keys from both perspectives
-        let session_key1 = derive_peer_session_key(&store1, &id2);
-        let session_key2 = derive_peer_session_key(&store2, &id1);
-
-        assert_eq!(
-            session_key1.0, session_key2.0,
-            "Session keys derived by reciprocal peers must match!"
-        );
-
-        // Test encryption from peer 1 and decryption by peer 2
-        let plaintext = b"Hello from Peer 1 to Peer 2";
-        let ciphertext = session_key1.encrypt(plaintext)?;
-        let decrypted = session_key2.decrypt(&ciphertext)?;
-        assert_eq!(plaintext, &decrypted[..]);
         Ok(())
     }
 }

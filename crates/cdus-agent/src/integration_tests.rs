@@ -935,13 +935,7 @@ mod tests {
         let s_store = Arc::clone(&store1);
         let s_manager = Arc::clone(&ftm1);
         thread::spawn(move || {
-            crate::file_transfer::handle_outgoing_transfer(
-                stream1,
-                s_store,
-                s_id,
-                crate::file_transfer::SessionKey([0u8; 32]),
-                s_manager,
-            )
+            crate::file_transfer::handle_outgoing_transfer(stream1, s_store, s_id, s_manager)
         });
 
         let r_store = Arc::clone(&store2);
@@ -951,7 +945,6 @@ mod tests {
             crate::file_transfer::handle_incoming_transfer_with_manager(
                 stream2,
                 r_store,
-                crate::file_transfer::SessionKey([0u8; 32]),
                 r_dir,
                 flume::unbounded().0,
                 r_manager,

@@ -10,7 +10,7 @@ use tracing::info;
 
 use cdus_agent::file_transfer::{
     handle_incoming_transfer_with_manager, handle_outgoing_transfer, FileStream,
-    FileTransferManager, SessionKey,
+    FileTransferManager,
 };
 use cdus_agent::store::Store;
 use cdus_common::FileMessage;
@@ -174,7 +174,6 @@ fn run_single_e2e_transfer(size_mb: u64, simulate_drop: bool) -> Result<(Duratio
     let manager1 = Arc::new(FileTransferManager::new(Arc::clone(&store1), prog_tx1));
     let manager2 = Arc::new(FileTransferManager::new(Arc::clone(&store2), prog_tx2));
 
-    let session_key = SessionKey([42u8; 32]);
     let start_time = Instant::now();
 
     if simulate_drop {
@@ -196,21 +195,18 @@ fn run_single_e2e_transfer(size_mb: u64, simulate_drop: bool) -> Result<(Duratio
         let t_id_1 = transfer_id.clone();
         let s1_clone = Arc::clone(&store1);
         let m1_clone = Arc::clone(&manager1);
-        let sk1 = session_key;
         let sender_phase1 = thread::spawn(move || {
-            handle_outgoing_transfer(Box::new(stream1), s1_clone, t_id_1, sk1, m1_clone)
+            handle_outgoing_transfer(Box::new(stream1), s1_clone, t_id_1, m1_clone)
         });
 
         let s2_clone = Arc::clone(&store2);
         let m2_clone = Arc::clone(&manager2);
-        let sk2 = session_key;
         let dl2 = dir2.path().to_path_buf();
         let peer1_id = id1.clone();
         let receiver_phase1 = thread::spawn(move || {
             handle_incoming_transfer_with_manager(
                 Box::new(stream2),
                 s2_clone,
-                sk2,
                 dl2,
                 flume::unbounded().0,
                 m2_clone,
@@ -245,21 +241,18 @@ fn run_single_e2e_transfer(size_mb: u64, simulate_drop: bool) -> Result<(Duratio
         let t_id_2 = transfer_id.clone();
         let s1_res = Arc::clone(&store1);
         let m1_res = Arc::clone(&manager1);
-        let sk1_res = session_key;
         let sender_phase2 = thread::spawn(move || {
-            handle_outgoing_transfer(Box::new(stream1_res), s1_res, t_id_2, sk1_res, m1_res)
+            handle_outgoing_transfer(Box::new(stream1_res), s1_res, t_id_2, m1_res)
         });
 
         let s2_res = Arc::clone(&store2);
         let m2_res = Arc::clone(&manager2);
-        let sk2_res = session_key;
         let dl2_res = dir2.path().to_path_buf();
         let peer1_id_res = id1.clone();
         let receiver_phase2 = thread::spawn(move || {
             handle_incoming_transfer_with_manager(
                 Box::new(stream2_res),
                 s2_res,
-                sk2_res,
                 dl2_res,
                 flume::unbounded().0,
                 m2_res,
@@ -293,21 +286,18 @@ fn run_single_e2e_transfer(size_mb: u64, simulate_drop: bool) -> Result<(Duratio
         let t_id_1 = transfer_id.clone();
         let s1_clone = Arc::clone(&store1);
         let m1_clone = Arc::clone(&manager1);
-        let sk1 = session_key;
         let sender = thread::spawn(move || {
-            handle_outgoing_transfer(Box::new(stream1), s1_clone, t_id_1, sk1, m1_clone)
+            handle_outgoing_transfer(Box::new(stream1), s1_clone, t_id_1, m1_clone)
         });
 
         let s2_clone = Arc::clone(&store2);
         let m2_clone = Arc::clone(&manager2);
-        let sk2 = session_key;
         let dl2 = dir2.path().to_path_buf();
         let peer1_id = id1.clone();
         let receiver = thread::spawn(move || {
             handle_incoming_transfer_with_manager(
                 Box::new(stream2),
                 s2_clone,
-                sk2,
                 dl2,
                 flume::unbounded().0,
                 m2_clone,

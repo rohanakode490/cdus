@@ -526,15 +526,10 @@ pub fn daemon_loop(
                         if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
                             match libp2p_manager_clone.open_file_stream(peer_id) {
                                 Ok(wrapped_stream) => {
-                                    let session_key = crate::file_transfer::derive_peer_session_key(
-                                        &store_clone,
-                                        &node_id,
-                                    );
                                     if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
                                         Box::new(wrapped_stream),
                                         store_clone,
                                         transfer_id,
-                                        session_key,
                                         transfer_manager,
                                     ) {
                                         error!("File transfer failed: {}", e);
@@ -582,15 +577,10 @@ pub fn daemon_loop(
                         if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
                             match libp2p_manager_clone.open_file_stream(peer_id) {
                                 Ok(wrapped_stream) => {
-                                    let session_key = crate::file_transfer::derive_peer_session_key(
-                                        &store_clone,
-                                        &node_id,
-                                    );
                                     if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
                                         Box::new(wrapped_stream),
                                         store_clone,
                                         transfer_id,
-                                        session_key,
                                         transfer_manager,
                                     ) {
                                         error!("Benchmark transfer failed: {}", e);
@@ -648,17 +638,11 @@ pub fn daemon_loop(
                                 if let Ok(peer_id) = record.peer_node_id.parse::<libp2p::PeerId>() {
                                     match libp2p_manager_clone.open_file_stream(peer_id) {
                                         Ok(wrapped_stream) => {
-                                            let session_key =
-                                                crate::file_transfer::derive_peer_session_key(
-                                                    &store_clone,
-                                                    &record.peer_node_id,
-                                                );
                                             if let Err(e) =
                                                 crate::file_transfer::handle_outgoing_transfer(
                                                     Box::new(wrapped_stream),
                                                     store_clone,
                                                     transfer_id,
-                                                    session_key,
                                                     libp2p_manager_clone.get_transfer_manager(),
                                                 )
                                             {

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 use cdus_agent::file_transfer::{
-    derive_peer_session_key, handle_incoming_transfer_with_manager, handle_outgoing_transfer,
-    FileStream, FileTransferManager, SessionKey,
+    handle_incoming_transfer_with_manager, handle_outgoing_transfer, FileStream,
+    FileTransferManager,
 };
 use cdus_agent::store::Store;
 use cdus_common::FileMessage;
@@ -106,17 +106,13 @@ fn random_bytes(len: usize) -> Vec<u8> {
     buf
 }
 
-type PairedTestNodes = (Arc<Store>, Arc<Store>, String, String, SessionKey);
+type PairedTestNodes = (Arc<Store>, Arc<Store>, String, String);
 
 /// Builds two paired stores and returns both stores plus their derived session key.
 ///
 /// Both stores add each other as a paired device with a known static key fixture.
-/// The `derive_peer_session_key` function is exercised here, testing the actual
-/// BLAKE3-based key derivation path used in production pairing.
 fn make_paired_stores(dir1: &std::path::Path, dir2: &std::path::Path) -> Result<PairedTestNodes> {
     // P1 Fix: use deterministic but distinct static key fixtures that match what
-    // the real Noise XX handshake would produce, so derive_peer_session_key()
-    // produces a matching key on both sides.
     const STATIC_KEY_A: [u8; 32] = [0xAA; 32];
     const STATIC_KEY_B: [u8; 32] = [0xBB; 32];
 
@@ -130,11 +126,8 @@ fn make_paired_stores(dir1: &std::path::Path, dir2: &std::path::Path) -> Result<
     store2.add_paired_device(&id1, "Desktop Node", Some(&STATIC_KEY_B))?;
 
     // P1 Fix: derive the session key the same way the daemon does — via
-    // derive_peer_session_key — instead of a hardcoded placeholder constant.
-    // This exercises the BLAKE3 KDF path and catches any regressions in it.
-    let session_key = derive_peer_session_key(&store1, &id2);
 
-    Ok((store1, store2, id1, id2, session_key))
+    Ok((store1, store2, id1, id2))
 }
 
 fn wait_and_handle_decision(manager: &FileTransferManager, transfer_id: &str, accepted: bool) {
@@ -158,7 +151,7 @@ fn test_multi_node_clean_e2e_transfer() -> Result<()> {
     let dir1 = tempdir()?;
     let dir2 = tempdir()?;
 
-    let (store1, store2, _id1, id2, session_key) = make_paired_stores(dir1.path(), dir2.path())?;
+    let (store1, store2, _id1, id2) = make_paired_stores(dir1.path(), dir2.path())?;
 
     let file_size: usize = 2 * 1024 * 1024; // 2 MB
     let source_path = dir1.path().join("test_file.bin");
@@ -191,20 +184,16 @@ fn test_multi_node_clean_e2e_transfer() -> Result<()> {
     let t_id = transfer_id.clone();
     let s1 = Arc::clone(&store1);
     let m1 = Arc::clone(&manager1);
-    let sk1 = SessionKey(session_key.0);
-    let sender =
-        thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id, sk1, m1));
+    let sender = thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id, m1));
 
     let (id1_for_receiver, _) = store2.get_or_create_identity(dir2.path())?; // re-fetch id1 via store2
     let s2 = Arc::clone(&store2);
     let m2 = Arc::clone(&manager2);
-    let sk2 = SessionKey(session_key.0);
     let dl2 = dir2.path().to_path_buf();
     let receiver = thread::spawn(move || {
         handle_incoming_transfer_with_manager(
             Box::new(stream2),
             s2,
-            sk2,
             dl2,
             flume::unbounded().0,
             m2,
@@ -238,7 +227,7 @@ fn test_multi_node_interrupt_and_resume() -> Result<()> {
     let dir1 = tempdir()?;
     let dir2 = tempdir()?;
 
-    let (store1, store2, _id1, id2, session_key) = make_paired_stores(dir1.path(), dir2.path())?;
+    let (store1, store2, _id1, id2) = make_paired_stores(dir1.path(), dir2.path())?;
 
     let file_size: usize = 3 * 1024 * 1024; // 3 MB
     let source_path = dir1.path().join("resumable_file.bin");
@@ -273,20 +262,16 @@ fn test_multi_node_interrupt_and_resume() -> Result<()> {
     let t_id1 = transfer_id.clone();
     let s1 = Arc::clone(&store1);
     let m1 = Arc::clone(&manager1);
-    let sk1 = SessionKey(session_key.0);
-    let sender1 =
-        thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id1, sk1, m1));
+    let sender1 = thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id1, m1));
 
     let (id1_for_recv1, _) = store2.get_or_create_identity(dir2.path())?;
     let s2 = Arc::clone(&store2);
     let m2 = Arc::clone(&manager2);
-    let sk2 = SessionKey(session_key.0);
     let dl2 = dir2.path().to_path_buf();
     let receiver1 = thread::spawn(move || {
         handle_incoming_transfer_with_manager(
             Box::new(stream2),
             s2,
-            sk2,
             dl2,
             flume::unbounded().0,
             m2,
@@ -319,21 +304,18 @@ fn test_multi_node_interrupt_and_resume() -> Result<()> {
     let t_id2 = transfer_id.clone();
     let s1_res = Arc::clone(&store1);
     let m1_res = Arc::clone(&manager1);
-    let sk1_res = SessionKey(session_key.0);
     let sender2 = thread::spawn(move || {
-        handle_outgoing_transfer(Box::new(res_stream1), s1_res, t_id2, sk1_res, m1_res)
+        handle_outgoing_transfer(Box::new(res_stream1), s1_res, t_id2, m1_res)
     });
 
     let (id1_for_recv2, _) = store2.get_or_create_identity(dir2.path())?;
     let s2_res = Arc::clone(&store2);
     let m2_res = Arc::clone(&manager2);
-    let sk2_res = SessionKey(session_key.0);
     let dl2_res = dir2.path().to_path_buf();
     let receiver2 = thread::spawn(move || {
         handle_incoming_transfer_with_manager(
             Box::new(res_stream2),
             s2_res,
-            sk2_res,
             dl2_res,
             flume::unbounded().0,
             m2_res,
@@ -381,7 +363,7 @@ fn test_multi_node_rejected_transfer() -> Result<()> {
     let dir1 = tempdir()?;
     let dir2 = tempdir()?;
 
-    let (store1, store2, _id1, id2, session_key) = make_paired_stores(dir1.path(), dir2.path())?;
+    let (store1, store2, _id1, id2) = make_paired_stores(dir1.path(), dir2.path())?;
 
     let file_size: usize = 512 * 1024; // 512 KB — small, we expect no bytes to land
     let source_path = dir1.path().join("rejected_file.bin");
@@ -413,20 +395,16 @@ fn test_multi_node_rejected_transfer() -> Result<()> {
     let t_id = transfer_id.clone();
     let s1 = Arc::clone(&store1);
     let m1 = Arc::clone(&manager1);
-    let sk1 = SessionKey(session_key.0);
-    let sender =
-        thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id, sk1, m1));
+    let sender = thread::spawn(move || handle_outgoing_transfer(Box::new(stream1), s1, t_id, m1));
 
     let (id1_for_receiver, _) = store2.get_or_create_identity(dir2.path())?;
     let s2 = Arc::clone(&store2);
     let m2 = Arc::clone(&manager2);
-    let sk2 = SessionKey(session_key.0);
     let dl2 = dir2.path().to_path_buf();
     let receiver = thread::spawn(move || {
         handle_incoming_transfer_with_manager(
             Box::new(stream2),
             s2,
-            sk2,
             dl2,
             flume::unbounded().0,
             m2,
