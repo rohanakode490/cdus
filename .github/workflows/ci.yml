@@ -90,21 +90,29 @@ jobs:
       - name: Build Binary
         run: go build -o cdus-relay ./cmd/cdus-relay
 
-      # CD deployment step to Hugging Face Spaces (only on main branch push)
+      # CD: copy relay/ into the Hugging Face Space (only on main branch push)
       - name: Deploy to Hugging Face Spaces
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: rakode490/cdus-relay-server
         run: |
-          # Use Git to push to Hugging Face space repository if HF_TOKEN is configured
           if [ -z "$HF_TOKEN" ]; then
-            echo "Skipping deployment: HF_TOKEN not set."
+            echo "::error::HF_TOKEN is not set, so the relay was not deployed."
+            exit 1
+          fi
+          space="$RUNNER_TEMP/space"
+          git clone "https://user:$HF_TOKEN@huggingface.co/spaces/$HF_SPACE" "$space"
+          # Mirror relay/ so deleted files disappear too; .gitattributes belongs to the Space.
+          git -C "$space" rm -rq --ignore-unmatch -- . ':!.gitattributes'
+          git -C "$GITHUB_WORKSPACE" archive HEAD:relay | tar -x -C "$space"
+          git -C "$space" add -A
+          if git -C "$space" diff --cached --quiet; then
+            echo "Space is already up to date."
             exit 0
           fi
-          git config --global user.email "ci-bot@cdus.io"
-          git config --global user.name "CDUS CI Bot"
-          git remote add hf https://user:$HF_TOKEN@huggingface.co/spaces/rohanakode/cdus-relay
-          git push -f hf main:main
+          git -C "$space" -c user.name="CDUS CI Bot" -c user.email="ci-bot@cdus.io" commit -qm "Deploy $GITHUB_SHA"
+          git -C "$space" push
 
   # =========================================================================
   # 3. ANDROID SHELL BUILDER
