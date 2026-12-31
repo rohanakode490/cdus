@@ -212,14 +212,11 @@ jobs:
             # Install Android debug APK
             adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
-            # Capture tauri-driver output to a log file for artifact upload on failure
+            # Run the cross-device suite under a virtual display. The driver opens the desktop
+            # app, so it needs the display too. It logs to a file for upload on failure.
+            # On one line: the emulator action runs each line in a shell of its own.
             mkdir -p /tmp/e2e-logs
-            tauri-driver --port 4444 > /tmp/e2e-logs/tauri-driver.log 2>&1 &
-            sleep 2
-
-            # Run cross-device dual-session test suite under virtual display
-            # On one line: the emulator action runs each line in a shell of its own
-            TAURI_BIN_PATH="$PWD/target/release/tauri-app" bash -o pipefail -c 'xvfb-run --auto-servernum bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log'
+            TAURI_BIN_PATH="$PWD/target/release/tauri-app" xvfb-run --auto-servernum bash -o pipefail -c 'tauri-driver --port 4444 > /tmp/e2e-logs/tauri-driver.log 2>&1 & sleep 2; bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log'
 
       # P2 Fix: Upload diagnostic logs on failure so engineers can post-mortem
       # the emulator run without re-triggering a full KVM job.
