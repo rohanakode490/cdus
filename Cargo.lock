@@ -1104,7 +1104,6 @@ dependencies = [
  "cdus-agent",
  "cdus-common",
  "flume",
- "libp2p",
  "once_cell",
  "parking_lot",
  "tracing",

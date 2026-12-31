@@ -937,3 +937,195 @@ fn a_scanned_qr_code_survives_a_connection_to_another_device() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(on_screen(&scanner), None);
 }
+
+// "Disconnect" lasts until this user connects again, whatever the other device does.
+
+fn session(a: &Node, b: &Node) -> bool {
+    a.sync.is_connected(&b.id) && b.sync.is_connected(&a.id)
+}
+
+fn sessions(a: &Node, b: &Node) -> bool {
+    a.sync.is_connected(&b.id) || b.sync.is_connected(&a.id)
+}
+
+#[test]
+fn a_disconnected_device_is_refused_over_wifi_until_our_user_connects() {
+    let (a, b) = (node(6251, None), node(6252, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    listen(&a);
+    listen(&b);
+    connect(&a, &b, 6252);
+    eventually("session", || session(&a, &b));
+
+    a.pm.disconnect_device(&b.id);
+    eventually("disconnect", || !sessions(&a, &b));
+    a.ipc.drain();
+    b.ipc.drain();
+    // What the auto-reconnect loop of B does.
+    connect(&b, &a, 6251);
+    thread::sleep(Duration::from_secs(1));
+    assert!(!sessions(&a, &b));
+    assert!(b.store.is_device_paired(&a.id).unwrap());
+    // Each event would be an error dialog or a toast, at every attempt.
+    assert_eq!(b.ipc.drain().collect::<Vec<_>>(), []);
+    assert_eq!(a.ipc.drain().collect::<Vec<_>>(), []);
+
+    a.sync.clear_manual_disconnect(&b.id);
+    connect(&a, &b, 6252);
+    eventually("new session", || session(&a, &b));
+    let clip = SyncMessage::ClipboardUpdate {
+        content: "back".into(),
+        timestamp: 1,
+    };
+    assert!(a.sync.send_to_peer(&b.id, clip));
+    eventually(
+        "clipboard",
+        || matches!(b.ipc.try_recv(), Ok(IpcMessage::SetClipboard { content, .. }) if content == "back"),
+    );
+}
+
+#[test]
+fn a_running_attempt_does_not_undo_a_disconnect() {
+    let (a, b) = (node(6253, None), node(6254, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    listen(&b);
+    // Holds up the attempt until the user has disconnected the device.
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    connect(&a, &b, gate.local_addr().unwrap().port());
+    a.pm.disconnect_device(&b.id);
+    let near = gate.accept().unwrap().0;
+    let far = std::net::TcpStream::connect("127.0.0.1:6254").unwrap();
+    for (from, to) in [(&near, &far), (&far, &near)] {
+        let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+    }
+    // The loop goes on with the next address, and then with the relay.
+    assert!(!a
+        .pm
+        .initiate_pairing("127.0.0.1:6254".parse().unwrap(), Some(b.id.clone())));
+    a.pm.reconnect_known_device(b.id.clone());
+
+    assert!(a.relay_out.is_empty(), "asked over the relay");
+    thread::sleep(Duration::from_secs(1));
+    assert!(!sessions(&a, &b));
+    assert!(a.ipc.is_empty(), "{:?}", a.ipc.try_recv());
+    assert!(a.sync.is_manually_disconnected(&b.id));
+}
+
+#[test]
+fn a_disconnected_device_is_refused_over_the_relay() {
+    let (a, b) = (node(6255, None), node(6256, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    // A handshake that has begun does not go on.
+    a.pm.reconnect_known_device(b.id.clone());
+    forward(&a, &b);
+    a.pm.disconnect_device(&b.id);
+    forward(&b, &a);
+    let candidate = RelaySignal::TurnCandidate {
+        relayed_addr: "127.0.0.1:1".parse().unwrap(),
+    };
+    deliver(&a, &b.id, candidate);
+    assert!(a.relay_out.is_empty(), "answered");
+    // Neither does a new one start. The other device is told, so that it stops waiting.
+    let request = ik_request(&a, &b);
+    send(&a, &b.id, request);
+
+    let answer = a.relay_out.try_recv().unwrap().payload;
+    let answer = general_purpose::STANDARD.decode(answer).unwrap();
+    assert!(matches!(
+        serde_json::from_slice(&answer),
+        Ok(RelaySignal::PairingError { message, .. }) if message == "disconnected"
+    ));
+    assert!(a.relay_out.is_empty(), "answered twice");
+    assert!(!confirmed_for(&a, &b));
+    assert!(a.ipc.is_empty(), "{:?}", a.ipc.try_recv());
+    assert_eq!(on_screen(&a), None);
+}
+
+#[test]
+fn a_disconnected_device_can_pair_anew_if_our_user_agrees() {
+    let (a, b) = (node(6257, None), node(6258, None));
+    pair(&a, &b);
+    listen(&a);
+    a.pm.disconnect_device(&b.id);
+    // B has unpaired A, and its user pairs again.
+    connect(&b, &a, 6257);
+    eventually("request", || on_screen(&a) == Some(b.id.clone()));
+    eventually("PIN", || on_screen(&b) == Some(a.id.clone()));
+    assert_eq!(shown_pin(&a), shown_pin(&b));
+    assert!(a.sync.is_manually_disconnected(&b.id));
+    assert!(a.pm.answer_pairing(&b.id, true));
+    assert!(b.pm.answer_pairing(&a.id, true));
+    eventually("session", || session(&a, &b));
+
+    a.pm.disconnect_device(&b.id);
+    eventually("disconnect", || !sessions(&a, &b));
+    b.store.remove_paired_device(&a.id).unwrap();
+    a.relay_out.drain();
+    b.relay_out.drain();
+    b.pm.initiate_remote_pairing(a.id.clone());
+    forward(&b, &a);
+    forward(&a, &b);
+    forward(&b, &a);
+    assert_eq!(on_screen(&a), Some(b.id.clone()));
+    assert!(!confirmed(&a));
+    assert_eq!(shown_pin(&a), shown_pin(&b));
+    assert!(a.pm.answer_pairing(&b.id, true));
+    assert!(!a.sync.is_manually_disconnected(&b.id));
+}
+
+#[test]
+fn connecting_to_an_address_ends_a_disconnect() {
+    let (a, b) = (node(6259, None), node(6260, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    listen(&b);
+    a.pm.disconnect_device(&b.id);
+    // The user typed it in: whose it is, only the handshake tells.
+    a.pm.initiate_pairing("127.0.0.1:6260".parse().unwrap(), None);
+    eventually("session", || session(&a, &b));
+}
+
+#[test]
+fn a_refused_attempt_over_the_relay_does_not_block_our_users_connect() {
+    // Only the device with the higher ID keeps waiting when both have asked.
+    let (one, other) = (node(6261, None), node(6262, None));
+    let (a, b) = if one.id < other.id {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    pair(&a, &b);
+    pair(&b, &a);
+    a.pm.disconnect_device(&b.id);
+    b.pm.reconnect_known_device(a.id.clone());
+    forward(&b, &a);
+    forward(&a, &b);
+    assert!(b.ipc.is_empty(), "{:?}", b.ipc.try_recv());
+
+    a.sync.clear_manual_disconnect(&b.id);
+    a.pm.reconnect_known_device(b.id.clone());
+    forward(&a, &b);
+    assert!(b.relay_out.recv_timeout(Duration::from_secs(2)).is_ok());
+}
+
+#[test]
+fn a_disconnected_device_that_connects_by_address_is_refused_quietly() {
+    let (a, b) = (node(6263, None), node(6264, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    listen(&a);
+    a.pm.disconnect_device(&b.id);
+    b.pm.initiate_pairing("127.0.0.1:6263".parse().unwrap(), None);
+    // Without the refusal, both report an error after 2 s.
+    let quiet = |n: &Node, wait| n.ipc.recv_timeout(Duration::from_secs(wait)).is_err();
+    assert!(quiet(&b, 3) && quiet(&a, 1));
+    assert_eq!(on_screen(&a), None);
+    assert!(!session(&a, &b));
+}

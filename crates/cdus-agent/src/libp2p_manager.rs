@@ -132,7 +132,7 @@ pub struct CdusBehaviour {
     pub stream: libp2p_stream::Behaviour,
 }
 
-use crate::pairing::{dispatch_sync_message, may_send, SyncManager, MAX_SYNC_MESSAGE};
+use crate::pairing::{dispatch_sync_message, SyncManager, MAX_SYNC_MESSAGE};
 
 #[derive(Debug, Clone)]
 pub enum SwarmCommand {
@@ -182,16 +182,20 @@ impl Outbox {
         &mut self,
         swarm: &mut libp2p::Swarm<CdusBehaviour>,
         store: &Store,
+        sync_manager: &SyncManager,
         peer: &PeerId,
     ) {
         while self.unanswered < MAX_UNANSWERED {
             let Some(msg) = self.waiting.pop_front() else {
                 return;
             };
-            if may_send(store, &peer.to_string(), &msg) {
+            if may_sync(store, sync_manager, peer) {
                 self.send(swarm, peer, msg);
             } else {
-                warn!("Not sending sync message to unpaired peer {}", peer);
+                warn!(
+                    "Not sending sync message to unpaired or disconnected peer {}",
+                    peer
+                );
             }
         }
     }
@@ -348,8 +352,8 @@ impl Libp2pManager {
                         incoming = incoming_streams.next() => {
                             if let Some((peer, stream)) = incoming {
                                 info!("Incoming file stream from {}", peer);
-                                if !matches!(store.is_device_paired(&peer.to_string()), Ok(true)) {
-                                    error!("Incoming file stream rejected: Peer {} is not paired", peer);
+                                if !may_sync(&store, &sync_manager, &peer) {
+                                    error!("Incoming file stream rejected: Peer {} is not paired or was disconnected", peer);
                                     continue;
                                 }
                                 let store_clone = Arc::clone(&store);
@@ -409,6 +413,10 @@ impl Libp2pManager {
                                 }
                                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                                     sync_manager.set_libp2p_connected(peer_id, true);
+                                    if sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                        info!("Closing libp2p connection: the user disconnected {}", peer_id);
+                                        let _ = swarm.disconnect_peer_id(peer_id);
+                                    }
                                 }
                                 SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
                                     sync_manager.set_libp2p_connected(peer_id, false);
@@ -422,7 +430,9 @@ impl Libp2pManager {
                                         CdusBehaviourEvent::Mdns(libp2p::mdns::Event::Discovered(list)) => {
                                             for (peer_id, multiaddr) in list {
                                                 info!("mDNS discovered libp2p peer: {} at {}", peer_id, multiaddr);
-                                                let _ = swarm.dial(multiaddr.clone());
+                                                if !sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                                    let _ = swarm.dial(multiaddr.clone());
+                                                }
                                             }
                                         }
                                         CdusBehaviourEvent::Mdns(libp2p::mdns::Event::Expired(list)) => {
@@ -434,11 +444,11 @@ impl Libp2pManager {
                                             if matches!(message, request_response::Message::Response { .. }) {
                                                 let outbox = outboxes.entry(peer).or_default();
                                                 outbox.unanswered = outbox.unanswered.saturating_sub(1);
-                                                outbox.send_waiting(&mut swarm, &store, &peer);
+                                                outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
                                             }
                                             // Anyone on the network can connect; only paired devices are heard or answered.
-                                            if !is_paired(&store, &peer) {
-                                                warn!("Dropping libp2p message from unpaired peer {}", peer);
+                                            if !may_sync(&store, &sync_manager, &peer) {
+                                                warn!("Dropping libp2p message from unpaired or disconnected peer {}", peer);
                                                 // It has now heard that it was removed.
                                                 if matches!(message, request_response::Message::Response { .. }) {
                                                     let _ = swarm.disconnect_peer_id(peer);
@@ -472,7 +482,7 @@ impl Libp2pManager {
                                             warn!("Sync message to {} failed: {}", peer, error);
                                             let outbox = outboxes.entry(peer).or_default();
                                             outbox.unanswered = outbox.unanswered.saturating_sub(1);
-                                            if is_paired(&store, &peer) {
+                                            if may_sync(&store, &sync_manager, &peer) {
                                                 // Greeting it again brings these.
                                                 outbox.waiting.retain(|m| {
                                                     !matches!(m, SyncMessage::NoteSync { .. } | SyncMessage::SettingsUpdate { .. })
@@ -481,7 +491,7 @@ impl Libp2pManager {
                                             } else {
                                                 let _ = swarm.disconnect_peer_id(peer);
                                             }
-                                            outbox.send_waiting(&mut swarm, &store, &peer);
+                                            outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
                                         }
                                         _ => {}
                                     }
@@ -496,7 +506,7 @@ impl Libp2pManager {
                                     outbox.send(&mut swarm, &peer, sync_msg);
                                 } else {
                                     outbox.waiting.push_back(sync_msg);
-                                    outbox.send_waiting(&mut swarm, &store, &peer);
+                                    outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
                                 }
                             }
                         }
@@ -506,7 +516,9 @@ impl Libp2pManager {
                                     SwarmCommand::AddAddress(peer_id, addr) => {
                                         info!("Manually adding address for {}: {}", peer_id, addr);
                                         swarm.add_peer_address(peer_id, addr);
-                                        let _ = swarm.dial(peer_id);
+                                        if !sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                            let _ = swarm.dial(peer_id);
+                                        }
                                     }
                                     SwarmCommand::Disconnect(peer_id) => {
                                         info!("Manually disconnecting libp2p peer: {}", peer_id);
@@ -529,10 +541,10 @@ impl Libp2pManager {
         &self,
         peer_id: PeerId,
     ) -> Result<crate::file_transfer::Libp2pFileStream> {
-        let is_paired = matches!(self.store.is_device_paired(&peer_id.to_string()), Ok(true));
-        if !is_paired {
+        let sync_manager = self.sync_manager.read().clone();
+        if !sync_manager.is_some_and(|s| may_sync(&self.store, &s, &peer_id)) {
             return Err(anyhow::anyhow!(
-                "Cannot open stream: Peer {} is not paired",
+                "Cannot open stream: Peer {} is not paired or was disconnected",
                 peer_id
             ));
         }
@@ -559,8 +571,10 @@ impl Libp2pManager {
     }
 }
 
-fn is_paired(store: &Store, peer: &PeerId) -> bool {
-    matches!(store.is_device_paired(&peer.to_string()), Ok(true))
+/// Whether to exchange anything with this peer: it is paired, and the user has not disconnected it.
+fn may_sync(store: &Store, sync_manager: &SyncManager, peer: &PeerId) -> bool {
+    let id = peer.to_string();
+    !sync_manager.is_manually_disconnected(&id) && matches!(store.is_device_paired(&id), Ok(true))
 }
 
 fn apply_pex_records(
@@ -838,6 +852,23 @@ mod tests {
         net.sync.broadcast(clip("direct"));
         assert_eq!(rx.recv_timeout(wait).unwrap(), clip("direct"));
         assert!(net.seen.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn a_disconnected_device_is_neither_heard_nor_told_anything() {
+        let net = net();
+        let id = net.peer.to_string();
+        net.store.add_paired_device(&id, "Friend", None).unwrap();
+        // The connection is still open, as in the moment after the user's click.
+        net.sync.mark_manually_disconnected(&id);
+        net.ask.send(clip("in")).unwrap();
+        let answer = net.seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(answer, Err(None));
+        assert!(net.ipc.is_empty(), "message was accepted");
+        assert!(net.sync.peer_ids().is_empty());
+        assert!(!net.sync.send_to_peer(&id, clip("out")));
+        net.sync.broadcast(clip("out"));
+        assert!(net.seen.recv_timeout(Duration::from_secs(1)).is_err());
     }
 
     #[test]

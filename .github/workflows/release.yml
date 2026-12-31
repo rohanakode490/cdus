@@ -42,7 +42,8 @@ jobs:
       matrix:
         include:
           - platform: linux
-            os: ubuntu-latest
+            # Built on the older system so that it also runs there: a newer glibc would not.
+            os: ubuntu-24.04
             artifact_pattern: |
               src-tauri/target/release/bundle/deb/*.deb
               src-tauri/target/release/bundle/appimage/*.AppImage

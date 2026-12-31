@@ -225,9 +225,6 @@ static ACTIVE_PAIRING: Lazy<
 static PAIRING_MANAGER: Lazy<std::sync::Mutex<Option<Arc<cdus_agent::pairing::PairingManager>>>> =
     Lazy::new(|| std::sync::Mutex::new(None));
 
-static LIBP2P_MANAGER: Lazy<Mutex<Option<Arc<cdus_agent::libp2p_manager::Libp2pManager>>>> =
-    Lazy::new(|| Mutex::new(None));
-
 static TRANSFER_MANAGER: Lazy<Mutex<Option<Arc<FileTransferManager>>>> =
     Lazy::new(|| Mutex::new(None));
 
@@ -328,7 +325,6 @@ fn start_core(path: &Path, device_name: &str) -> Result<String, String> {
     *AGENT_TX.lock().unwrap() = Some(tx.clone());
     *TRANSFER_MANAGER.lock().unwrap() = Some(transfer_manager);
     *RELAY_MANAGER.lock().unwrap() = Some(Arc::clone(&relay));
-    *LIBP2P_MANAGER.lock().unwrap() = Some(Arc::clone(&libp2p_manager));
     *PAIRING_MANAGER.lock().unwrap() = Some(Arc::clone(&pm));
 
     let (event_tx, events) = flume::unbounded();
@@ -607,21 +603,7 @@ pub fn clear_clipboard_history() {
 #[uniffi::export]
 pub fn disconnect_device(node_id: String) {
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-        pm.mark_manually_disconnected(&node_id);
-        if !pm
-            .sync_manager
-            .send_to_peer(&node_id, SyncMessage::Disconnect)
-        {
-            pm.sync_manager.remove_peer(&node_id);
-        }
-    }
-    if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
-        tm.cancel_all_transfers_for_peer(&node_id);
-    }
-    if let Some(lm) = LIBP2P_MANAGER.lock().unwrap().as_ref() {
-        if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-            lm.disconnect_peer(peer_id);
-        }
+        pm.disconnect_device(&node_id);
     }
 }
 
@@ -761,8 +743,13 @@ pub fn get_paired_devices() -> Vec<PairedDevice> {
 
 #[uniffi::export]
 pub fn unpair_device(node_id: String) {
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let _ = store.remove_paired_device(&node_id);
+    if let (Some(store), Some(pm)) = (
+        STORE.lock().unwrap().as_ref(),
+        PAIRING_MANAGER.lock().unwrap().as_ref(),
+    ) {
+        if store.remove_paired_device(&node_id).is_ok() {
+            pm.sync_manager.clear_manual_disconnect(&node_id);
+        }
     }
 }
 
@@ -808,6 +795,7 @@ pub fn get_pairing_status() -> Option<PairingStatus> {
 #[uniffi::export]
 pub fn initiate_pairing(node_id: String) {
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
+        pm.sync_manager.clear_manual_disconnect(&node_id);
         let device = {
             let discovered = DISCOVERED.lock();
             let found = discovered.iter().find(|d| d.0 == node_id);
@@ -841,7 +829,11 @@ pub fn initiate_pairing(node_id: String) {
                     "FFI: mDNS failed for {}, falling back to relay",
                     node_id_clone
                 );
-                pm_clone.initiate_remote_pairing(node_id_clone);
+                if pm_clone.is_device_paired(&node_id_clone) {
+                    pm_clone.reconnect_known_device(node_id_clone);
+                } else {
+                    pm_clone.initiate_remote_pairing(node_id_clone);
+                }
             }
         });
     }
@@ -877,6 +869,7 @@ pub fn pair_with_qr(payload: String) {
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
         match pm.parse_qr_payload(&payload) {
             Ok((node_id, secret, label, port, ips, key)) => {
+                pm.sync_manager.clear_manual_disconnect(&node_id);
                 if pm.is_device_paired(&node_id) {
                     send(IpcMessage::AlreadyPaired { node_id, label });
                     return;

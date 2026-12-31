@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 /// (node ID, secret, label, port, IPs, static key)
 pub type ParsedQr = (String, String, String, u16, Vec<String>, Vec<u8>);
 
+/// Sent instead of the confirmation to a paired device that our user disconnected.
+const DISCONNECTED: u8 = 2;
+
 /// How long a pairing may wait for an answer before others can use the slot.
 pub(crate) const PAIRING_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 120 });
 
@@ -82,6 +85,9 @@ impl ActivePairingState {
 pub struct SyncManager {
     peers: Mutex<HashMap<String, (Sender<SyncMessage>, TransportType)>>,
     libp2p: Mutex<Option<Libp2pLink>>,
+    /// Devices that the user disconnected. Nothing goes to or comes from them until
+    /// this user connects them again.
+    manually_disconnected: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Reaches paired peers that have no LAN session.
@@ -90,6 +96,7 @@ struct Libp2pLink {
     tx: Sender<(PeerId, SyncMessage)>,
     connected: HashSet<PeerId>,
     retries: HashMap<PeerId, Retry>,
+    manually_disconnected: Arc<Mutex<HashSet<String>>>,
 }
 
 /// When to greet a peer again that missed a message.
@@ -104,8 +111,10 @@ const RETRY_DELAYS: (Duration, Duration) = (Duration::from_secs(1), Duration::fr
 
 impl Libp2pLink {
     fn reaches(&self, peer: &PeerId) -> bool {
+        let id = peer.to_string();
         self.connected.contains(peer)
-            && matches!(self.store.is_device_paired(&peer.to_string()), Ok(true))
+            && !self.manually_disconnected.lock().contains(&id)
+            && matches!(self.store.is_device_paired(&id), Ok(true))
     }
 
     /// TURN loses messages, so of the direct sessions only LAN is better than
@@ -125,6 +134,7 @@ impl SyncManager {
         Self {
             peers: Mutex::new(HashMap::new()),
             libp2p: Mutex::new(None),
+            manually_disconnected: Arc::default(),
         }
     }
 }
@@ -136,6 +146,20 @@ impl Default for SyncManager {
 }
 
 impl SyncManager {
+    pub(crate) fn mark_manually_disconnected(&self, node_id: &str) {
+        let mut marked = self.manually_disconnected.lock();
+        marked.insert(node_id.to_string());
+    }
+
+    /// Only for what this user asked for: connecting the device, or unpairing it.
+    pub fn clear_manual_disconnect(&self, node_id: &str) {
+        self.manually_disconnected.lock().remove(node_id);
+    }
+
+    pub fn is_manually_disconnected(&self, node_id: &str) -> bool {
+        self.manually_disconnected.lock().contains(node_id)
+    }
+
     #[tracing::instrument(skip(self, tx))]
     pub fn add_peer(&self, node_id: String, tx: Sender<SyncMessage>, transport: TransportType) {
         let mut peers = self.peers.lock();
@@ -167,6 +191,7 @@ impl SyncManager {
             tx,
             connected: HashSet::new(),
             retries: HashMap::new(),
+            manually_disconnected: Arc::clone(&self.manually_disconnected),
         });
     }
 
@@ -351,7 +376,6 @@ pub struct PairingManager {
     pub libp2p_manager: Arc<Libp2pManager>,
     active_oob_secret: QrSecret,
     target_oob_secret: ScannedQr,
-    manually_disconnected: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl PairingManager {
@@ -382,22 +406,24 @@ impl PairingManager {
             libp2p_manager,
             active_oob_secret: Arc::new(Mutex::new(None)),
             target_oob_secret: Arc::new(Mutex::new(None)),
-            manually_disconnected: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 
-    pub fn mark_manually_disconnected(&self, node_id: &str) {
-        self.manually_disconnected
-            .lock()
-            .insert(node_id.to_string());
-    }
-
-    pub fn clear_manual_disconnect(&self, node_id: &str) {
-        self.manually_disconnected.lock().remove(node_id);
-    }
-
-    pub fn is_manually_disconnected(&self, node_id: &str) -> bool {
-        self.manually_disconnected.lock().contains(node_id)
+    /// The user disconnects a paired device, until they connect it again.
+    pub fn disconnect_device(&self, node_id: &str) {
+        self.sync_manager.mark_manually_disconnected(node_id);
+        if !self
+            .sync_manager
+            .send_to_peer(node_id, SyncMessage::Disconnect)
+        {
+            self.sync_manager.remove_peer(node_id);
+        }
+        self.libp2p_manager
+            .get_transfer_manager()
+            .cancel_all_transfers_for_peer(node_id);
+        if let Ok(peer_id) = node_id.parse::<PeerId>() {
+            self.libp2p_manager.disconnect_peer(peer_id);
+        }
     }
 
     pub fn node_id(&self) -> &str {
@@ -421,6 +447,9 @@ impl PairingManager {
         };
         if accepted && state.pin.is_empty() {
             return false;
+        }
+        if accepted {
+            self.sync_manager.clear_manual_disconnect(node_id);
         }
         *state.confirmed.lock() = Some(accepted);
         true
@@ -563,6 +592,19 @@ impl PairingManager {
                 "Noise_XX_25519_ChaChaPoly_BLAKE2s"
             };
             let use_ik = pattern.contains("_IK_");
+            // XX may be a new pairing. Its last message tells.
+            if use_ik && self.sync_manager.is_manually_disconnected(&source_uuid) {
+                info!("Refusing {}: the user disconnected it", source_uuid);
+                // Unanswered, its request would stay open and block one from our user.
+                let refusal = RelaySignal::PairingError {
+                    node_id: self.node_id.clone(),
+                    message: "disconnected".to_string(),
+                };
+                let _ = self
+                    .relay_manager
+                    .send_signal(source_uuid, serde_json::to_vec(&refusal)?);
+                return Ok(());
+            }
             let noise_data = &payload[1..];
 
             let params: NoiseParams = pattern.parse().unwrap();
@@ -747,6 +789,12 @@ impl PairingManager {
                 );
                 return Ok(());
             }
+            let disconnected = self.sync_manager.is_manually_disconnected(&source_uuid);
+            if disconnected && state.is_initiator {
+                info!("Dropping handshake: the user disconnected {}", source_uuid);
+                *ap = None;
+                return Ok(());
+            }
 
             let mut handshake_lock = state.handshake.lock();
             if let Some(ref mut noise) = *handshake_lock {
@@ -820,12 +868,20 @@ impl PairingManager {
                                     return Err(anyhow::anyhow!("Untrusted relay peer"));
                                 }
 
+                                if disconnected && payload.intent != Some(HandshakeIntent::Pair) {
+                                    drop(handshake_lock);
+                                    *ap = None;
+                                    return Ok(());
+                                }
+                                // Our user disconnected it, so they have to agree again.
+                                let trusted = trust == PeerTrust::Trusted && !disconnected;
+
                                 let nonce = check_reveal(
                                     &state.sas,
                                     payload.sas_nonce.as_deref(),
                                     noise.get_remote_static(),
                                 );
-                                if trust != PeerTrust::Trusted && nonce.is_none() {
+                                if !trusted && nonce.is_none() {
                                     drop(handshake_lock);
                                     *ap = None;
                                     return Err(anyhow::anyhow!("PIN commitment not met"));
@@ -876,10 +932,12 @@ impl PairingManager {
                                     payload.oob_secret.as_ref(),
                                 ) {
                                     info!("Relay OOB pairing: secret matched! Auto-confirming.");
+                                    // Our user showed it the code.
+                                    self.sync_manager.clear_manual_disconnect(&source_uuid);
                                     state.silent = true;
                                 }
                                 // Auto-confirm a paired device that proved its key
-                                if trust == PeerTrust::Trusted {
+                                if trusted {
                                     info!("Device {} is already paired. Auto-confirming relay pairing.", state.remote_id);
                                     state.silent = true;
                                 }
@@ -1058,6 +1116,9 @@ impl PairingManager {
             source_uuid, relayed_addr
         );
 
+        if self.sync_manager.is_manually_disconnected(&source_uuid) {
+            return;
+        }
         // Before the local user has accepted, the candidate must not end the pairing.
         let ready = self
             .relay_slot(&source_uuid)
@@ -1211,7 +1272,36 @@ impl PairingManager {
         }
 
         info!("Initiating remote pairing with {} via relay", target_uuid);
+        self.start_relay_handshake(target_uuid, false);
+    }
 
+    pub fn reconnect_known_device(&self, target_uuid: String) {
+        if self.sync_manager.is_manually_disconnected(&target_uuid) {
+            info!("Not reconnecting: the user disconnected {}", target_uuid);
+            return;
+        }
+        if self.store.is_device_revoked(&self.node_id).unwrap_or(false)
+            || self.store.is_device_revoked(&target_uuid).unwrap_or(false)
+        {
+            warn!(
+                "Cannot reconnect: device is revoked (local or target: {})",
+                target_uuid
+            );
+            return;
+        }
+
+        if !self.store.is_device_paired(&target_uuid).unwrap_or(false) {
+            warn!(
+                "reconnect_known_device called for unpaired device {}",
+                target_uuid
+            );
+            return;
+        }
+        info!("Reconnecting to known device {} via relay", target_uuid);
+        self.start_relay_handshake(target_uuid, true);
+    }
+
+    fn start_relay_handshake(&self, target_uuid: String, is_reconnect: bool) {
         let mut remote_static = None;
         if let Ok(Some(device)) = self.store.get_paired_device(&target_uuid) {
             remote_static = device.static_key;
@@ -1246,11 +1336,8 @@ impl PairingManager {
                 .map(|a| a.to_string())
                 .collect(),
             oob_secret: None,
-            intent: Some(if use_ik {
-                HandshakeIntent::Reconnect
-            } else {
-                HandshakeIntent::Pair
-            }),
+            // Only IK sends this payload here, and IK is only for known keys.
+            intent: Some(HandshakeIntent::Reconnect),
             sas_nonce: None,
         };
         let initiator_payload_bytes = serde_json::to_vec(&initiator_payload).unwrap();
@@ -1281,35 +1368,33 @@ impl PairingManager {
                 let sig = RelaySignal::Noise(prefixed_msg);
                 let sig_bytes = serde_json::to_vec(&sig).unwrap();
 
-                let has_oob = self
-                    .target_oob_secret
-                    .lock()
-                    .as_ref()
-                    .map(|(id, _, _)| id == &target_uuid)
-                    .unwrap_or(false);
-
-                if use_ik {
-                    info!(
-                        "Auto-confirming outgoing relay pairing for device: {}",
-                        target_uuid
-                    );
-                }
+                let matches_qr = !is_reconnect
+                    && self
+                        .target_oob_secret
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == &target_uuid);
+                let label = if is_reconnect {
+                    "Known Device"
+                } else {
+                    "Remote Device (Relay)"
+                };
                 let confirmed = Arc::new(Mutex::new(use_ik.then_some(true)));
                 let state = ActivePairingState {
                     pin: String::new(),
                     is_initiator: true,
                     remote_id: target_uuid.clone(),
-                    remote_label: "Remote Device (Relay)".to_string(),
+                    remote_label: label.to_string(),
                     confirmed: Arc::clone(&confirmed),
                     handshake: Arc::new(Mutex::new(Some(noise))),
-                    silent: use_ik || has_oob,
-                    is_reconnect: use_ik,
+                    silent: use_ik || matches_qr,
+                    is_reconnect,
                     sas: nonce.to_vec(),
                     sas_hash: Vec::new(),
                     started: Instant::now(),
                 };
                 if let Err(e) = self.start_relay_pairing(state, !use_ik) {
-                    return warn!("Not pairing with {}: {}", target_uuid, e);
+                    return warn!("Not connecting to {}: {}", target_uuid, e);
                 }
                 if let Err(e) = self
                     .relay_manager
@@ -1320,126 +1405,6 @@ impl PairingManager {
                 }
             }
             Err(e) => error!("Failed to write Noise message (step 1): {}", e),
-        }
-    }
-
-    pub fn reconnect_known_device(&self, target_uuid: String) {
-        self.clear_manual_disconnect(&target_uuid);
-        if self.store.is_device_revoked(&self.node_id).unwrap_or(false)
-            || self.store.is_device_revoked(&target_uuid).unwrap_or(false)
-        {
-            warn!(
-                "Cannot reconnect: device is revoked (local or target: {})",
-                target_uuid
-            );
-            return;
-        }
-
-        if !self.store.is_device_paired(&target_uuid).unwrap_or(false) {
-            warn!(
-                "reconnect_known_device called for unpaired device {}",
-                target_uuid
-            );
-            return;
-        }
-        info!("Reconnecting to known device {} via relay", target_uuid);
-        self.initiate_remote_pairing_silent(target_uuid);
-    }
-
-    fn initiate_remote_pairing_silent(&self, target_uuid: String) {
-        let mut remote_static = None;
-        if let Ok(Some(device)) = self.store.get_paired_device(&target_uuid) {
-            remote_static = device.static_key;
-        }
-
-        let use_ik = remote_static.is_some();
-        let pattern = if use_ik {
-            "Noise_IK_25519_ChaChaPoly_BLAKE2s"
-        } else {
-            "Noise_XX_25519_ChaChaPoly_BLAKE2s"
-        };
-
-        let params: NoiseParams = pattern.parse().unwrap();
-        let mut builder = Builder::new(params);
-        builder = builder.local_private_key(&self.private_key);
-        if let Some(ref rs) = remote_static {
-            builder = builder.remote_public_key(rs);
-        }
-        let mut noise = builder.build_initiator().unwrap();
-
-        let initiator_payload = HandshakePayload {
-            label: self
-                .store
-                .get_state("device_name")
-                .unwrap()
-                .unwrap_or_else(|| "Unknown Device".to_string()),
-            node_id: self.node_id.clone(),
-            libp2p_addresses: self
-                .libp2p_manager
-                .get_listen_addresses()
-                .into_iter()
-                .map(|a| a.to_string())
-                .collect(),
-            oob_secret: None,
-            intent: Some(HandshakeIntent::Reconnect),
-            sas_nonce: None,
-        };
-        let initiator_payload_bytes = serde_json::to_vec(&initiator_payload).unwrap();
-
-        let nonce: [u8; 32] = rand::random();
-        let first = if use_ik {
-            initiator_payload_bytes
-        } else {
-            match local_static_key(&self.private_key) {
-                Ok(key) => sas_commit(&nonce, &key).to_vec(),
-                Err(e) => return error!("Cannot commit to PIN: {}", e),
-            }
-        };
-
-        let mut buf = [0u8; 1024];
-        match noise.write_message(&first, &mut buf) {
-            Ok(n) => {
-                info!(
-                    "Sending silent handshake initiation (step 1) to {} via relay using {}",
-                    target_uuid,
-                    if use_ik { "IK" } else { "XX" }
-                );
-                let prefix = if use_ik { 0x01 } else { 0x00 };
-                let mut prefixed_msg = vec![prefix];
-                prefixed_msg.extend_from_slice(&buf[..n]);
-
-                let sig = RelaySignal::Noise(prefixed_msg);
-                let sig_bytes = serde_json::to_vec(&sig).unwrap();
-
-                let confirmed = Arc::new(Mutex::new(use_ik.then_some(true)));
-                let state = ActivePairingState {
-                    pin: String::new(),
-                    is_initiator: true,
-                    remote_id: target_uuid.clone(),
-                    remote_label: "Known Device".to_string(),
-                    confirmed: Arc::clone(&confirmed),
-                    handshake: Arc::new(Mutex::new(Some(noise))),
-                    silent: use_ik,
-                    is_reconnect: true,
-                    sas: nonce.to_vec(),
-                    sas_hash: Vec::new(),
-                    started: Instant::now(),
-                };
-                if let Err(e) = self.start_relay_pairing(state, !use_ik) {
-                    return warn!("Not reconnecting to {}: {}", target_uuid, e);
-                }
-                if let Err(e) = self
-                    .relay_manager
-                    .send_signal(target_uuid.clone(), sig_bytes)
-                {
-                    error!(
-                        "Failed to send silent handshake initiation via relay: {}",
-                        e
-                    );
-                    release_pairing(&self.relay_slot(&target_uuid), &confirmed);
-                }
-            }
-            Err(e) => error!("Failed to write silent Noise message (step 1): {}", e),
         }
     }
 
@@ -1463,7 +1428,7 @@ impl PairingManager {
             };
 
             for device in paired_devices {
-                if self.is_manually_disconnected(&device.node_id) {
+                if self.sync_manager.is_manually_disconnected(&device.node_id) {
                     continue;
                 }
                 let is_connected = self.sync_manager.is_connected(&device.node_id);
@@ -1719,7 +1684,10 @@ impl PairingManager {
         target_node_id: Option<String>,
     ) -> bool {
         if let Some(ref tid) = target_node_id {
-            self.clear_manual_disconnect(tid);
+            if self.sync_manager.is_manually_disconnected(tid) {
+                info!("Not connecting: the user disconnected {}", tid);
+                return false;
+            }
             if self.store.is_device_revoked(tid).unwrap_or(false) {
                 warn!("Cannot initiate pairing: target device {} is revoked", tid);
                 return false;
@@ -1940,6 +1908,10 @@ fn run_turn_sync_session(
     store: Arc<Store>,
     libp2p_manager: Arc<Libp2pManager>,
 ) -> Result<()> {
+    if sync_manager.is_manually_disconnected(&node_id) {
+        info!("No session: the user disconnected {}", node_id);
+        return Ok(());
+    }
     let (tx, rx) = flume::unbounded::<SyncMessage>();
     sync_manager.add_peer(node_id.clone(), tx.clone(), TransportType::Relay);
     let res = turn_sync_loop(
@@ -1951,6 +1923,7 @@ fn run_turn_sync_session(
         &ipc_tx,
         &store,
         &libp2p_manager,
+        &sync_manager,
     );
     sync_manager.end_session(node_id, &ipc_tx);
     res
@@ -1966,6 +1939,7 @@ fn turn_sync_loop(
     ipc_tx: &Sender<IpcMessage>,
     store: &Store,
     libp2p_manager: &Libp2pManager,
+    sync_manager: &SyncManager,
 ) -> Result<()> {
     info!("TURN Sync session started for {} ({})", label, node_id);
 
@@ -2035,6 +2009,7 @@ fn turn_sync_loop(
                         }
                         let closing = ends_session(&msg, node_id);
                         match msg {
+                            _ if sync_manager.is_manually_disconnected(node_id) => {}
                             SyncMessage::PeerExchange { peers } => {
                                 inject_pex(libp2p_manager, peers)
                             }
@@ -2057,7 +2032,13 @@ fn turn_sync_loop(
         }
 
         // 2. Check for outgoing messages
-        match rx.try_recv() {
+        // An older session of the peer never gets the Disconnect that the newest one gets.
+        let next = if sync_manager.is_manually_disconnected(node_id) {
+            Ok(SyncMessage::Disconnect)
+        } else {
+            rx.try_recv()
+        };
+        match next {
             Ok(msg) => {
                 if !may_send(store, node_id, &msg) {
                     info!("Peer {} is no longer paired, closing session", label);
@@ -2391,7 +2372,17 @@ fn handle_incoming_connection_inner(
         warn!("Rejecting {}: key does not match pairing.", remote_node_id);
         return Err(anyhow::anyhow!("Key mismatch"));
     }
-    let is_paired = trust == PeerTrust::Trusted;
+    let disconnected = sync_manager.is_manually_disconnected(&remote_node_id);
+    if disconnected && initiator_intent != Some(HandshakeIntent::Pair) {
+        info!("Refusing {}: the user disconnected it", remote_node_id);
+        write_ws_framed(&mut ws, &mut transport, &[DISCONNECTED])?;
+        // Closing with its confirmation unread could discard our answer.
+        let _ = ws.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = read_ws_framed(&mut ws, &mut transport);
+        return Ok(());
+    }
+    // If it pairs anew, our user has to agree again.
+    let is_paired = trust == PeerTrust::Trusted && !disconnected;
 
     // Stale pairing check
     if let Some(HandshakeIntent::Reconnect) = initiator_intent {
@@ -2800,6 +2791,9 @@ fn handle_outgoing_connection_inner(
         // For XX: -> s, se + payload
         // For IK: (Already finished)
         if !use_ik {
+            // Connecting by address, only the handshake tells that it is a paired device.
+            let trusted =
+                store.peer_trust(&remote_node_id, noise.get_remote_static())? == PeerTrust::Trusted;
             let self_payload = HandshakePayload {
                 label: self_label.clone(),
                 node_id: self_node_id.clone(),
@@ -2809,7 +2803,7 @@ fn handle_outgoing_connection_inner(
                     .map(|a| a.to_string())
                     .collect(),
                 oob_secret: oob_secret.clone(),
-                intent: Some(if is_reconnect {
+                intent: Some(if is_reconnect || trusted {
                     HandshakeIntent::Reconnect
                 } else {
                     HandshakeIntent::Pair
@@ -2866,6 +2860,10 @@ fn handle_outgoing_connection_inner(
             return Err(anyhow::anyhow!("Key mismatch"));
         }
         let is_paired = trust == PeerTrust::Trusted;
+        if asked_for.is_none() {
+            // The user entered an address, and this is whose it is.
+            sync_manager.clear_manual_disconnect(&remote_node_id);
+        }
 
         if is_paired {
             info!(
@@ -3026,6 +3024,10 @@ fn handle_outgoing_connection_inner(
                     });
                     return Err(anyhow::anyhow!("Stale pairing"));
                 }
+                Ok(data) if data == [DISCONNECTED] => {
+                    info!("The user of {} disconnected us", remote_node_id);
+                    return Ok(());
+                }
                 _ => {
                     return Err(anyhow::anyhow!(
                         "Remote side did not confirm trusted session"
@@ -3062,6 +3064,10 @@ fn run_sync_session(
     store: Arc<Store>,
     libp2p_manager: Arc<Libp2pManager>,
 ) -> Result<()> {
+    if sync_manager.is_manually_disconnected(&node_id) {
+        info!("No session: the user disconnected {}", node_id);
+        return Ok(());
+    }
     let (tx, rx) = flume::unbounded::<SyncMessage>();
     sync_manager.add_peer(node_id.clone(), tx.clone(), TransportType::Lan);
 
@@ -3077,6 +3083,7 @@ fn run_sync_session(
         &ipc_tx,
         &store,
         &libp2p_manager,
+        &sync_manager,
     );
     sync_manager.end_session(node_id, &ipc_tx);
     res
@@ -3092,6 +3099,7 @@ fn sync_loop(
     ipc_tx: &Sender<IpcMessage>,
     store: &Store,
     libp2p_manager: &Libp2pManager,
+    sync_manager: &SyncManager,
 ) -> Result<()> {
     // Two peers sending large messages at once would block each other for good on
     // a blocking socket: what does not fit stays queued and the loop flushes it.
@@ -3182,6 +3190,7 @@ fn sync_loop(
                         }
                         let closing = ends_session(&msg, node_id);
                         match msg {
+                            _ if sync_manager.is_manually_disconnected(node_id) => {}
                             SyncMessage::PeerExchange { peers } => {
                                 inject_pex(libp2p_manager, peers)
                             }
@@ -3231,7 +3240,13 @@ fn sync_loop(
         }
 
         // 4. Check for outgoing messages
-        match rx.try_recv() {
+        // An older session of the peer never gets the Disconnect that the newest one gets.
+        let next = if sync_manager.is_manually_disconnected(node_id) {
+            Ok(SyncMessage::Disconnect)
+        } else {
+            rx.try_recv()
+        };
+        match next {
             Ok(msg) => {
                 let is_disconnect = msg == SyncMessage::Disconnect;
                 if !may_send(store, node_id, &msg) {
@@ -3526,6 +3541,18 @@ mod tests {
             Err(flume::RecvTimeoutError::Disconnected)
         );
         assert!(sm.is_connected("node1"));
+    }
+
+    #[test]
+    fn a_disconnect_also_ends_an_older_session() {
+        let (sm, ipc, _peer, _socket) = session("node1");
+        let (tx, _rx) = flume::unbounded();
+        sm.add_peer("node1".to_string(), tx, TransportType::Lan);
+        sm.mark_manually_disconnected("node1");
+        assert_eq!(
+            ipc.recv_timeout(Duration::from_secs(5)),
+            Err(flume::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

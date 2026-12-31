@@ -5,6 +5,7 @@ use cdus_common::IpcMessage;
 use ed25519_dalek::{Signer, SigningKey};
 use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -187,6 +188,25 @@ impl RelayManager {
         &self.node_id
     }
 
+    /// Describes a failed request, and locks this device out if the relay says it is revoked.
+    /// Only the body tells: a proxy or another program on this address may answer 403 too.
+    fn refusal(&self, what: &str, e: ureq::Error) -> anyhow::Error {
+        let message = anyhow::anyhow!("{}: {}", what, e);
+        if let ureq::Error::Status(403, resp) = e {
+            let mut body = String::new();
+            let read = resp.into_reader().take(64).read_to_string(&mut body);
+            // 64 bytes read means there may be more.
+            if matches!(read, Ok(n) if n < 64) && body.trim() == "revoked" {
+                error!("Relay: {}: this device is REVOKED", what);
+                let _ = self.tx.send(IpcMessage::RevokeDevice {
+                    uuid: self.node_id.clone(),
+                });
+                return anyhow::anyhow!("Device is revoked by relay");
+            }
+        }
+        message
+    }
+
     pub fn get_turn_credentials(&self) -> Result<TurnCredentials> {
         let url = format!("{}/v1/turn?uuid={}", self.relay_url, self.node_id);
         info!("Fetching TURN credentials from relay at {}...", url);
@@ -197,14 +217,7 @@ impl RelayManager {
 
         let resp = match self.signed(agent.get(&url), "/v1/turn", b"").call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(403, _)) => {
-                error!("Relay rejected TURN credentials: Device is REVOKED (403 Forbidden)");
-                let _ = self.tx.send(IpcMessage::RevokeDevice {
-                    uuid: self.node_id.clone(),
-                });
-                return Err(anyhow::anyhow!("Device is revoked by relay"));
-            }
-            Err(e) => return Err(anyhow::anyhow!("Failed to fetch TURN credentials: {}", e)),
+            Err(e) => return Err(self.refusal("Failed to fetch TURN credentials", e)),
         };
 
         if resp.status() == 200 {
@@ -254,14 +267,7 @@ impl RelayManager {
             .send_bytes(&body)
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(403, _)) => {
-                error!("Relay rejected registration: Device is REVOKED (403 Forbidden)");
-                let _ = self.tx.send(IpcMessage::RevokeDevice {
-                    uuid: self.node_id.clone(),
-                });
-                return Err(anyhow::anyhow!("Device is revoked by relay"));
-            }
-            Err(e) => return Err(anyhow::anyhow!("Registration failed: {}", e)),
+            Err(e) => return Err(self.refusal("Registration failed", e)),
         };
 
         if resp.status() == 201 || resp.status() == 200 {
@@ -466,10 +472,9 @@ impl RelayManager {
                     Err(e) => {
                         if let tungstenite::Error::Http(ref resp) = e {
                             if resp.status() == tungstenite::http::StatusCode::FORBIDDEN {
-                                error!("Relay: Connection rejected with 403 Forbidden - Device is REVOKED!");
-                                let _ = tx.send(IpcMessage::RevokeDevice {
-                                    uuid: manager.node_id.clone(),
-                                });
+                                // The body may be cut off here: registering gets the full answer
+                                // and locks the device out if it is revoked.
+                                let _ = manager.register();
                             }
                         }
                         let err_msg = format!("Connection failed: {}", e);
@@ -732,5 +737,108 @@ mod tests {
 
         feedback.assert();
         telemetry.assert();
+    }
+
+    /// How `call` fails when a server answers 403 with `body`, and whether it locks the device out.
+    fn refused(
+        body: &str,
+        call: impl FnOnce(&RelayManager) -> Result<()>,
+    ) -> (String, Vec<IpcMessage>) {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.any_request();
+            then.status(403).body(body);
+        });
+        let (tx, rx) = flume::unbounded();
+        let relay = RelayManager::new("me".into(), server.base_url(), tx).0;
+        (
+            call(&relay).unwrap_err().to_string(),
+            rx.try_iter().collect(),
+        )
+    }
+
+    fn is_lock_out(message: &IpcMessage) -> bool {
+        matches!(message, IpcMessage::RevokeDevice { uuid } if uuid == "me")
+    }
+
+    const OTHER_403_BODIES: [&str; 4] = [
+        "",
+        "not approved by that device\n",
+        "<html>Your access was revoked</html>",
+        // Too long to be read in full.
+        "revoked                                                                 !",
+    ];
+
+    #[test]
+    fn test_only_the_relays_own_403_locks_the_device_out() {
+        let calls: [fn(&RelayManager) -> Result<()>; 2] = [
+            |relay| relay.register(),
+            |relay| relay.get_turn_credentials().map(|_| ()),
+        ];
+        for call in calls {
+            for body in OTHER_403_BODIES {
+                let (error, sent) = refused(body, call);
+                assert!(sent.is_empty(), "{body:?}: {sent:?}");
+                assert!(error.contains("403"), "{error}");
+            }
+            let (_, sent) = refused("revoked\n", call);
+            assert!(sent.len() == 1 && is_lock_out(&sent[0]), "{sent:?}");
+        }
+    }
+
+    /// What the signaling loop reports when the first registration works and everything
+    /// after it is a 403 whose `body` arrives after the headers.
+    fn refused_signaling(body: &'static str) -> Vec<IpcMessage> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while stream.read_line(&mut line).unwrap() > 2 {
+                    let header = line.to_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let (status, body) = match i {
+                    0 => ("201 Created", ""),
+                    _ => ("403 Forbidden", body),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.get_mut().write_all(head.as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                // The WebSocket client may have hung up already.
+                let _ = stream.get_mut().write_all(body.as_bytes());
+            }
+        });
+
+        let (tx, rx) = flume::unbounded();
+        let (relay, outgoing_rx) = RelayManager::new("me".into(), url, tx);
+        relay.start_signaling_loop(outgoing_rx);
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(IpcMessage::RelayStatus { .. })) {
+            seen.push(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+        }
+        seen
+    }
+
+    #[test]
+    fn test_refused_signaling_locks_out_only_a_revoked_device() {
+        for body in OTHER_403_BODIES {
+            let seen = refused_signaling(body);
+            assert!(
+                matches!(&seen[..], [IpcMessage::RelayStatus { connected: false, error: Some(e) }] if e.contains("403")),
+                "{body:?}: {seen:?}"
+            );
+        }
+        let seen = refused_signaling("revoked\n");
+        assert!(seen.len() == 2 && is_lock_out(&seen[0]), "{seen:?}");
     }
 }

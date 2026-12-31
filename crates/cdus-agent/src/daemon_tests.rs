@@ -587,3 +587,56 @@ fn a_repeated_lockout_changes_nothing_but_an_unfinished_one_goes_on() {
     lock_out();
     assert_eq!(logged(), 1);
 }
+
+#[test]
+fn a_disconnected_device_does_not_sync_over_libp2p_until_our_user_connects() {
+    let a = engine();
+    let b = engine();
+    a.start();
+    b.start();
+    pair(&a, &b);
+    connect(&a, &b);
+    a.pm.disconnect_device(&b.id);
+    eventually("disconnect", || !a.reaches(&b) && !b.reaches(&a));
+
+    // B's side connects by itself.
+    let addrs = a.lm.get_listen_addresses();
+    for addr in addrs {
+        b.lm.inject_address(a.lm.get_peer_id(), addr);
+    }
+    a.tx.send(copied("from a", 1)).unwrap();
+    b.tx.send(copied("from b", 2)).unwrap();
+    assert!(a.lm.open_file_stream(b.lm.get_peer_id()).is_err());
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(a.history(), ["from a"]);
+    assert_eq!(b.history(), ["from b"]);
+    assert!(!a.sync.peer_ids().contains(&b.id));
+    assert!(!a.reaches(&b) && !b.reaches(&a));
+
+    a.sync.clear_manual_disconnect(&b.id);
+    connect(&a, &b);
+    a.tx.send(copied("again", crate::now_ms())).unwrap();
+    eventually("clipboard", || b.history()[0] == "again");
+}
+
+#[test]
+fn a_disconnected_device_can_be_revoked() {
+    let a = engine();
+    let peer = a.direct_peer("peer");
+    a.store.add_paired_device("gone", "Gone", None).unwrap();
+    a.pm.disconnect_device("gone");
+    a.handle(vec![IpcMessage::RevokeDevice {
+        uuid: "gone".into(),
+    }]);
+    assert!(a.store.is_device_revoked("gone").unwrap());
+    assert!(!a.store.is_device_paired("gone").unwrap());
+    assert!(matches!(
+        peer.try_recv(),
+        Ok(SyncMessage::DeviceRevocation { .. })
+    ));
+
+    a.pm.disconnect_device("peer");
+    assert_eq!(peer.try_recv(), Ok(SyncMessage::Disconnect));
+    a.handle(vec![IpcMessage::RevokeDevice { uuid: a.id.clone() }]);
+    assert!(a.store.get_paired_devices().unwrap().is_empty());
+}

@@ -36,6 +36,10 @@ const MAX_CHUNKS: u64 = 4 * 1024 * 1024;
 /// How long a repeated request waits for the first run to end. A receiver that lost its
 /// connection without noticing stops by itself after the 60s above.
 const PREVIOUS_RUN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 65 });
+/// How long the sender waits for the next Ack.
+const ACK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the sender looks for a cancellation while it waits for the receiver.
+const ACK_STEP: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
 
 /// Why a transfer was stopped from outside; `None` if the user did it here.
 type CancelReason = Option<&'static str>;
@@ -419,6 +423,11 @@ impl FileStream for Libp2pFileStream {
         }
         Ok(msg)
     }
+}
+
+/// How long the receiver may take to flush and hash the whole file before its final Ack.
+fn final_ack_timeout(total_bytes: u64) -> Duration {
+    ACK_TIMEOUT + Duration::from_secs(total_bytes / 50_000_000)
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -1003,6 +1012,53 @@ pub fn handle_outgoing_transfer(
     res
 }
 
+/// The receiver's next message, or `None` if the user cancelled. Everything else that ends
+/// the transfer is an error: another cancellation, a lost connection, nothing for `limit`.
+fn wait_for_reply(
+    stream: &mut dyn FileStream,
+    db: &Store,
+    transfer_id: &str,
+    cancel_rx: &Receiver<CancelReason>,
+    crash_rx: &Receiver<()>,
+    limit: Duration,
+) -> Result<Option<FileMessage>> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(reason) = cancel_rx.try_recv() {
+            info!("Outgoing transfer {} cancelled by user", transfer_id);
+            let _ = stream.write_message(&FileMessage::Cancel {
+                transfer_id: transfer_id.to_string(),
+            });
+            thread::sleep(Duration::from_millis(50));
+            return stop_transfer(db, transfer_id, reason).map(|_| None);
+        }
+        if crash_rx.try_recv().is_ok() {
+            error!("Outgoing transfer {} SIMULATED CRASH", transfer_id);
+            return Err(anyhow!("SIMULATED_CRASH"));
+        }
+        match stream.read_message_timeout(ACK_STEP) {
+            Ok(FileMessage::Error(e)) => return Err(anyhow!("Receiver error: {}", e.reason)),
+            Ok(FileMessage::Cancel { .. }) => {
+                return stop_transfer(db, transfer_id, CANCELLED_BY_PEER).map(|_| None)
+            }
+            Ok(reply) => return Ok(Some(reply)),
+            Err(e)
+                if e.to_string().to_lowercase().contains("timeout")
+                    || e.to_string().to_lowercase().contains("timed out")
+                    || e.to_string()
+                        .to_lowercase()
+                        .contains("deadline has elapsed") =>
+            {
+                if start.elapsed() >= limit {
+                    error!("Outgoing transfer {} timed out", transfer_id);
+                    return Err(anyhow!("Transfer timed out"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn handle_outgoing_transfer_inner(
     stream: &mut dyn FileStream,
     db: Arc<Store>,
@@ -1107,63 +1163,26 @@ fn handle_outgoing_transfer_inner(
             }
         }
 
-        let mut timeout_count = 0;
         while pending_acks >= max_pending_acks {
-            if let Ok(reason) = cancel_rx.try_recv() {
-                info!(
-                    "Outgoing transfer {} cancelled by user (during flow control)",
-                    transfer_id
-                );
-                let _ = stream.write_message(&FileMessage::Cancel {
+            let Some(reply) = wait_for_reply(
+                stream,
+                &db,
+                &transfer_id,
+                &cancel_rx,
+                &crash_rx,
+                ACK_TIMEOUT,
+            )?
+            else {
+                return Ok(());
+            };
+            if let FileMessage::Ack(a) = reply {
+                pending_acks = pending_acks.saturating_sub(1);
+                db.update_bytes_confirmed(&transfer_id, a.bytes_confirmed)?;
+                let _ = manager.progress_tx.send(ProgressEvent::Progress {
                     transfer_id: transfer_id.clone(),
+                    bytes_confirmed: a.bytes_confirmed,
+                    total_bytes: record.total_bytes as u64,
                 });
-                thread::sleep(Duration::from_millis(50));
-                return stop_transfer(&db, &transfer_id, reason);
-            }
-            if crash_rx.try_recv().is_ok() {
-                error!(
-                    "Outgoing transfer {} SIMULATED CRASH (during flow control)",
-                    transfer_id
-                );
-                return Err(anyhow!("SIMULATED_CRASH"));
-            }
-            match stream.read_message_timeout(Duration::from_secs(5)) {
-                Ok(FileMessage::Ack(a)) => {
-                    timeout_count = 0;
-                    pending_acks = pending_acks.saturating_sub(1);
-                    db.update_bytes_confirmed(&transfer_id, a.bytes_confirmed)?;
-                    let _ = manager.progress_tx.send(ProgressEvent::Progress {
-                        transfer_id: transfer_id.clone(),
-                        bytes_confirmed: a.bytes_confirmed,
-                        total_bytes: record.total_bytes as u64,
-                    });
-                }
-                Ok(FileMessage::Error(e)) => return Err(anyhow!("Receiver error: {}", e.reason)),
-                Ok(FileMessage::Cancel { .. }) => {
-                    return stop_transfer(&db, &transfer_id, CANCELLED_BY_PEER)
-                }
-                Err(e)
-                    if e.to_string().to_lowercase().contains("timeout")
-                        || e.to_string().to_lowercase().contains("timed out")
-                        || e.to_string()
-                            .to_lowercase()
-                            .contains("deadline has elapsed") =>
-                {
-                    timeout_count += 1;
-                    if timeout_count >= MAX_TIMEOUT_RETRIES {
-                        error!(
-                            "Outgoing transfer {} timed out in flow control after {} retries",
-                            transfer_id, timeout_count
-                        );
-                        return Err(anyhow!("Transfer timed out"));
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-                _ => {
-                    timeout_count = 0;
-                    continue;
-                }
             }
         }
 
@@ -1190,63 +1209,26 @@ fn handle_outgoing_transfer_inner(
         manager.check_crash_trigger(&transfer_id, chunk_meta.offset + chunk_meta.length as u64);
     }
 
-    let mut timeout_count = 0;
     while pending_acks > 0 {
-        if let Ok(reason) = cancel_rx.try_recv() {
-            info!(
-                "Outgoing transfer {} cancelled by user (during final drain)",
-                transfer_id
-            );
-            let _ = stream.write_message(&FileMessage::Cancel {
+        let Some(reply) = wait_for_reply(
+            stream,
+            &db,
+            &transfer_id,
+            &cancel_rx,
+            &crash_rx,
+            ACK_TIMEOUT,
+        )?
+        else {
+            return Ok(());
+        };
+        if let FileMessage::Ack(a) = reply {
+            pending_acks = pending_acks.saturating_sub(1);
+            db.update_bytes_confirmed(&transfer_id, a.bytes_confirmed)?;
+            let _ = manager.progress_tx.send(ProgressEvent::Progress {
                 transfer_id: transfer_id.clone(),
+                bytes_confirmed: a.bytes_confirmed,
+                total_bytes: record.total_bytes as u64,
             });
-            thread::sleep(Duration::from_millis(50));
-            return stop_transfer(&db, &transfer_id, reason);
-        }
-        if crash_rx.try_recv().is_ok() {
-            error!(
-                "Outgoing transfer {} SIMULATED CRASH (during final drain)",
-                transfer_id
-            );
-            return Err(anyhow!("SIMULATED_CRASH"));
-        }
-        match stream.read_message_timeout(Duration::from_secs(5)) {
-            Ok(FileMessage::Ack(a)) => {
-                timeout_count = 0;
-                pending_acks = pending_acks.saturating_sub(1);
-                db.update_bytes_confirmed(&transfer_id, a.bytes_confirmed)?;
-                let _ = manager.progress_tx.send(ProgressEvent::Progress {
-                    transfer_id: transfer_id.clone(),
-                    bytes_confirmed: a.bytes_confirmed,
-                    total_bytes: record.total_bytes as u64,
-                });
-            }
-            Ok(FileMessage::Error(e)) => return Err(anyhow!("Receiver error: {}", e.reason)),
-            Ok(FileMessage::Cancel { .. }) => {
-                return stop_transfer(&db, &transfer_id, CANCELLED_BY_PEER)
-            }
-            Err(e)
-                if e.to_string().to_lowercase().contains("timeout")
-                    || e.to_string().to_lowercase().contains("timed out")
-                    || e.to_string()
-                        .to_lowercase()
-                        .contains("deadline has elapsed") =>
-            {
-                timeout_count += 1;
-                if timeout_count >= MAX_TIMEOUT_RETRIES {
-                    error!(
-                        "Outgoing transfer {} timed out in final drain after {} retries",
-                        transfer_id, timeout_count
-                    );
-                    return Err(anyhow!("Transfer timed out"));
-                }
-                continue;
-            }
-            Err(e) => return Err(e),
-            _ => {
-                timeout_count = 0;
-                continue;
-            }
         }
     }
 
@@ -1254,7 +1236,12 @@ fn handle_outgoing_transfer_inner(
         transfer_id: transfer_id.clone(),
         file_hash: record.file_hash.clone(),
     }))?;
-    match stream.read_message_timeout(Duration::from_secs(60))? {
+    let limit = final_ack_timeout(record.total_bytes as u64);
+    let Some(reply) = wait_for_reply(stream, &db, &transfer_id, &cancel_rx, &crash_rx, limit)?
+    else {
+        return Ok(());
+    };
+    match reply {
         FileMessage::Ack(_) => {
             db.update_transfer_status(&transfer_id, "complete")?;
             let _ = manager.progress_tx.send(ProgressEvent::Complete {
@@ -1266,7 +1253,6 @@ fn handle_outgoing_transfer_inner(
                 },
             });
         }
-        FileMessage::Error(e) => return Err(anyhow!("Receiver error: {}", e.reason)),
         _ => return Err(anyhow!("Unexpected final message")),
     }
     Ok(())
@@ -2842,5 +2828,117 @@ mod tests {
         assert!(receiver2.join().unwrap().is_err());
         assert_eq!(*manager.active_transfers.lock(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn test_final_ack_timeout_grows_with_the_file() {
+        let secs = |bytes| final_ack_timeout(bytes).as_secs();
+        assert_eq!(secs(0), 60);
+        assert_eq!(secs(10_000_000_000), 260);
+        assert_eq!(secs(u64::MAX), 60 + u64::MAX / 50_000_000);
+    }
+
+    #[test]
+    fn test_final_wait_can_be_stopped() -> Result<()> {
+        // Stops a sender that waits for the final Ack. Returns its result, its status and
+        // the failures reported to the UI.
+        let stop = |stop: &dyn Fn(&FileTransferManager, &str, MockFileStream)| {
+            let pair = Pair::new().unwrap();
+            let (manager, seen) = manager(&pair.stores[0]);
+            let (tx1, rx1) = flume::unbounded();
+            let (tx2, rx2) = flume::unbounded();
+            let stream = Box::new(MockFileStream { tx: tx1, rx: rx2 });
+            let (store, id, m) = (pair.stores[0].clone(), pair.id.clone(), manager.clone());
+            let sender = thread::spawn(move || handle_outgoing_transfer(stream, store, id, m));
+            let mut peer = MockFileStream { tx: tx2, rx: rx1 };
+            loop {
+                let reply = match peer.read_message().unwrap() {
+                    FileMessage::Request(_) => FileMessage::Acceptance(TransferAcceptance {
+                        transfer_id: pair.id.clone(),
+                        accepted: true,
+                        resume_from: 0,
+                        missing_chunks: None,
+                    }),
+                    FileMessage::Chunk(chunk) => ack(&pair.id, chunk.chunk_index),
+                    _ => break,
+                };
+                peer.write_message(&reply).unwrap();
+            }
+            // Let it start waiting.
+            thread::sleep(Duration::from_millis(20));
+            stop(&manager, &pair.id, peer);
+            let start = std::time::Instant::now();
+            while !sender.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(3), "still waiting");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let ok = sender.join().unwrap().is_ok();
+            (ok, pair.statuses()[0].clone(), failures(&seen))
+        };
+        let paused = |reason: &str| (false, "paused".to_string(), vec![reason.to_string()]);
+
+        // The user who cancels already knows.
+        let by_user = (true, "paused".to_string(), vec![]);
+        let result = stop(&|manager, id, mut peer| {
+            manager.cancel_transfer(id);
+            let told = peer.read_message_timeout(Duration::from_secs(3));
+            assert!(matches!(told, Ok(FileMessage::Cancel { .. })), "{told:?}");
+        });
+        assert_eq!(result, by_user);
+        // The same if the peer can no longer be told.
+        let result = stop(&|manager, id, peer| {
+            drop(peer.rx);
+            manager.cancel_transfer(id);
+            thread::sleep(ACK_STEP * 2);
+        });
+        assert_eq!(result, by_user);
+        let result = stop(&|manager, _, _peer| {
+            manager.cancel_all_transfers_for_peer("peer-2");
+            thread::sleep(ACK_STEP * 2);
+        });
+        assert_eq!(result, paused("Peer disconnected"));
+        let result = stop(&|_, id, mut peer| {
+            let transfer_id = id.to_string();
+            peer.write_message(&FileMessage::Cancel { transfer_id })
+                .unwrap();
+        });
+        assert_eq!(result, paused("Cancelled by the other device"));
+        // A lost connection.
+        let result = stop(&|_, _, peer| drop(peer));
+        assert_eq!(result, paused("Worker closed: Disconnected"));
+
+        // Not stopped at all: a slow receiver still completes.
+        let result = stop(&|_, id, mut peer| {
+            thread::sleep(ACK_STEP * 3);
+            peer.write_message(&ack(id, u32::MAX)).unwrap();
+        });
+        assert_eq!(result, (true, "complete".to_string(), vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_silent_receiver_counts_as_lost_after_the_limit() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::init(dir.path())?;
+        let (tx, rx) = flume::unbounded();
+        let mut stream = TrackedStream {
+            inner: &mut MockFileStream { tx, rx },
+            lost: false,
+        };
+        let (cancel_rx, crash_rx) = (flume::unbounded().1, flume::unbounded().1);
+        let start = std::time::Instant::now();
+        let limit = ACK_STEP * 2;
+        let res = wait_for_reply(&mut stream, &store, "id", &cancel_rx, &crash_rx, limit);
+        assert_eq!(res.unwrap_err().to_string(), "Transfer timed out");
+        assert!(stream.lost && start.elapsed() >= limit);
+        Ok(())
+    }
+
+    fn ack(transfer_id: &str, chunk_index: u32) -> FileMessage {
+        FileMessage::Ack(ChunkAck {
+            transfer_id: transfer_id.to_string(),
+            chunk_index,
+            bytes_confirmed: 0,
+        })
     }
 }

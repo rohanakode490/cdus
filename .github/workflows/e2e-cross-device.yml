@@ -84,7 +84,8 @@ jobs:
   # =========================================================================
   android-desktop-e2e:
     name: Android Emulator ↔ Desktop E2E (Ubuntu KVM)
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 has no webkit2gtk-driver package.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

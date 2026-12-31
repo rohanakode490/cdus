@@ -20,7 +20,7 @@ use cdus_agent::turn_manager::TurnManager;
 use cdus_agent::{
     broadcast_event, daemon_loop, message_kind, now_ms, set_local_only, update_setting, EVENT_BUS,
 };
-use cdus_common::{IpcMessage, SyncMessage};
+use cdus_common::IpcMessage;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -385,8 +385,6 @@ fn main() {
                 let node_id_clone = node_id.clone();
                 let label_clone = label.clone();
                 let port = cli.port;
-                let transfer_manager_clone = Arc::clone(&transfer_manager);
-                let libp2p_manager_clone = Arc::clone(&libp2p_manager);
 
                 thread::spawn(move || {
                     'request: {
@@ -687,6 +685,7 @@ fn main() {
                                 IpcMessage::PairWithQr { payload } => {
                                     match pm_clone.parse_qr_payload(&payload) {
                                         Ok((node_id, secret, label, port, ips, key)) => {
+                                            sync_manager_ipc.clear_manual_disconnect(&node_id);
                                             if pm_clone.is_device_paired(&node_id) {
                                                 let _ = stream.write_all(
                                                     &serde_json::to_vec(&IpcMessage::Log(
@@ -812,6 +811,7 @@ fn main() {
                                     let _ = stream.write_all(&resp_bytes);
                                 }
                                 IpcMessage::PairWith { node_id } => {
+                                    sync_manager_ipc.clear_manual_disconnect(&node_id);
                                     let device_info = {
                                         let list = discovered_devices_clone.lock();
                                         let found_in_list = list
@@ -900,6 +900,7 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::PairWithRemote { uuid } => {
+                                    sync_manager_ipc.clear_manual_disconnect(&uuid);
                                     let pm_init = Arc::clone(&pm_clone);
                                     thread::spawn(move || {
                                         if pm_init.is_device_paired(&uuid) {
@@ -1026,6 +1027,7 @@ fn main() {
                                 IpcMessage::UnpairDevice { node_id } => {
                                     match store_clone.remove_paired_device(&node_id) {
                                         Ok(_) => {
+                                            sync_manager_ipc.clear_manual_disconnect(&node_id);
                                             let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
                                                 "Device unpaired".to_string(),
                                             ))
@@ -1042,16 +1044,7 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::DisconnectDevice { node_id } => {
-                                    pm_clone.mark_manually_disconnected(&node_id);
-                                    if !sync_manager_ipc
-                                        .send_to_peer(&node_id, SyncMessage::Disconnect)
-                                    {
-                                        sync_manager_ipc.remove_peer(&node_id);
-                                    }
-                                    transfer_manager_clone.cancel_all_transfers_for_peer(&node_id);
-                                    if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                                        libp2p_manager_clone.disconnect_peer(peer_id);
-                                    }
+                                    pm_clone.disconnect_device(&node_id);
                                     broadcast_event(IpcMessage::PeerDisconnected {
                                         node_id: node_id.clone(),
                                     });
