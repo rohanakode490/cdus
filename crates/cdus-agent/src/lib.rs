@@ -447,10 +447,6 @@ pub fn daemon_loop(
                         continue;
                     }
 
-                    if !picked && store.is_current_local_only().unwrap_or(false) {
-                        info!("Ignoring remote clipboard update: current local clipboard item is marked local-only");
-                        continue;
-                    }
                     if !picked && store.is_content_local_only(&content).unwrap_or(false) {
                         info!("Ignoring remote clipboard update: incoming content is marked local-only");
                         continue;
@@ -569,6 +565,10 @@ pub fn daemon_loop(
                                 error!("Clipboard not available in daemon loop");
                             }
                         }
+                        if picked {
+                            share_clipboard(&store, &sync_manager, content.clone(), timestamp);
+                        }
+
                         broadcast_event(IpcMessage::SetClipboard {
                             content,
                             timestamp,

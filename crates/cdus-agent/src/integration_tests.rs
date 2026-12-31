@@ -1186,7 +1186,7 @@ mod tests {
         let history = store.get_recent_events(1).unwrap();
         assert!(history[0].local_only); // now true
 
-        // 2. Test incoming SetClipboard prevention when local is local-only
+        // 2. A later copy on a peer still arrives when the current item is local-only
         let (tx3, rx3) = flume::unbounded();
         tx3.send(IpcMessage::SetClipboard {
             content: "Remote Override".to_string(),
@@ -1212,11 +1212,11 @@ mod tests {
             lm.clone(),
         );
 
-        // Verify that since our current item ("Private Password") is local-only,
-        // the SetClipboard request from Remote was IGNORED (i.e. not written to clipboard or database).
         let history = store.get_recent_events(5).unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].content, "Private Password");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "Remote Override");
+        assert_eq!(history[1].content, "Private Password");
+        assert!(history[1].local_only);
     }
 
     #[test]

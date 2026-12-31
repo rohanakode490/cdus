@@ -558,7 +558,16 @@ impl Libp2pManager {
 
         let stream = self
             .runtime
-            .block_on(async { control.clone().open_stream(peer_id, protocol).await })?;
+            .block_on(async { control.clone().open_stream(peer_id, protocol).await })
+            .map_err(|e| match e {
+                libp2p_stream::OpenStreamError::Io(e) => {
+                    warn!("No direct connection to {}: {}", peer_id, e);
+                    anyhow::anyhow!(
+                        "Files can only be sent when both devices are on the same Wi-Fi"
+                    )
+                }
+                e => e.into(),
+            })?;
 
         Ok(crate::file_transfer::Libp2pFileStream::new(
             stream,
