@@ -3,6 +3,18 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Set by release.yml from the git tag; local and CI debug builds use the fallback below.
+val releaseTag: String? = System.getenv("CDUS_RELEASE_TAG")?.ifEmpty { null }
+val releaseKeystore: String? = System.getenv("ANDROID_KEYSTORE_PATH")?.ifEmpty { null }
+
+// Android only installs an update with a higher code: v0.2.1 -> 201, v1.0.0 -> 10000.
+fun versionCodeOf(tag: String): Int {
+    val match = Regex("""v?(\d+)\.(\d{1,2})\.(\d{1,2})(-.+)?""").matchEntire(tag)
+        ?: throw GradleException("Release tag '$tag' must look like v1.2.3 (minor and patch at most 99)")
+    val (major, minor, patch) = match.destructured
+    return major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()
+}
+
 android {
     namespace = "io.cdus.app"
     compileSdk = 36
@@ -11,14 +23,26 @@ android {
         applicationId = "io.cdus.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = releaseTag?.let(::versionCodeOf) ?: 2
+        versionName = releaseTag?.removePrefix("v") ?: "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

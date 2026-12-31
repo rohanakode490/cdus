@@ -46,8 +46,30 @@ pub struct RevocationEvent {
     pub revoked_uuid: String,
 }
 
-/// The relay rejects requests over 64 KiB, and JSON escaping adds to the size.
-const MAX_LOG_BYTES: usize = 32 << 10;
+/// Relay used when none is configured. Release builds set `CDUS_DEFAULT_RELAY_URL`.
+pub const DEFAULT_RELAY_URL: &str = match option_env!("CDUS_DEFAULT_RELAY_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "http://localhost:8080",
+};
+
+/// The relay rejects larger requests.
+const MAX_BODY_BYTES: usize = 64 << 10;
+
+/// The longest start of `s` that takes at most `room` bytes once escaped as JSON.
+fn fit_json(s: &str, mut room: usize) -> &str {
+    for (i, c) in s.char_indices() {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        if size > room {
+            return &s[..i];
+        }
+        room -= size;
+    }
+    s
+}
 
 #[derive(Clone)]
 pub struct RelayManager {
@@ -68,7 +90,7 @@ impl RelayManager {
         (
             Self {
                 node_id,
-                relay_url,
+                relay_url: relay_url.trim().trim_end_matches('/').to_string(),
                 tx,
                 outgoing_tx,
                 identity: None,
@@ -130,20 +152,17 @@ impl RelayManager {
         request
     }
 
-    /// Sends user feedback. `logs` is cut to fit the relay's request limit.
+    /// Sends user feedback, cut to fit the relay's request limit: `logs` first, then `content`.
     pub fn send_feedback(&self, content: &str, logs: &str) -> Result<()> {
-        let mut end = logs.len().min(MAX_LOG_BYTES);
-        while !logs.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.upload(
-            "/v1/feedback",
-            serde_json::json!({
-                "device_uuid": self.node_id,
-                "content": content,
-                "logs": &logs[..end],
-            }),
-        )
+        self.upload("/v1/feedback", self.feedback_body(content, logs))
+    }
+
+    fn feedback_body(&self, content: &str, logs: &str) -> serde_json::Value {
+        let body = |content: &str, logs: &str| serde_json::json!({ "device_uuid": self.node_id, "content": content, "logs": logs });
+        let room =
+            |content: &str| MAX_BODY_BYTES.saturating_sub(body(content, "").to_string().len());
+        let content = fit_json(content, room(""));
+        body(content, fit_json(logs, room(content)))
     }
 
     pub fn send_telemetry(&self, payload: &str) -> Result<()> {
@@ -162,10 +181,6 @@ impl RelayManager {
             .set("Content-Type", "application/json");
         self.signed(request, path, &body).send_bytes(&body)?;
         Ok(())
-    }
-
-    pub fn relay_url(&self) -> &str {
-        &self.relay_url
     }
 
     pub fn node_id(&self) -> &str {
@@ -289,7 +304,7 @@ impl RelayManager {
     }
 
     pub fn start_signaling_loop(&self, outgoing_rx: Receiver<SignalMessage>) {
-        let base_url = self.relay_url.trim().trim_end_matches('/');
+        let base_url = self.relay_url.as_str();
         let ws_url = if base_url.starts_with("https://") {
             base_url.replace("https://", "wss://")
         } else if base_url.starts_with("http://") {
@@ -616,7 +631,74 @@ mod tests {
     }
 
     #[test]
-    fn test_uploads_are_signed_and_logs_fit_the_relay_limit() {
+    fn test_feedback_always_fits_the_relay_limit() {
+        let relay = RelayManager::new("node".into(), "http://x".into(), flume::unbounded().0).0;
+        for unit in [
+            "a",
+            "é",
+            "😀",
+            "\"",
+            "\\",
+            "\n",
+            "\r\t",
+            "\u{8}\u{c}",
+            "\u{0}\u{1f}",
+        ] {
+            let long = unit.repeat(100_000);
+
+            // Long logs are cut from the end, and never at the cost of the user's text.
+            let body = relay.feedback_body("my \"text\"", &long);
+            let size = body.to_string().len();
+            assert!(
+                size <= 64 << 10 && size > (64 << 10) - 16,
+                "{unit:?}: {size}"
+            );
+            assert_eq!(body["content"], "my \"text\"");
+            assert!(long.starts_with(body["logs"].as_str().unwrap()));
+
+            // Long text pushes the logs out.
+            let body = relay.feedback_body(&long, &long);
+            let size = body.to_string().len();
+            assert!(
+                size <= 64 << 10 && size > (64 << 10) - 16,
+                "{unit:?}: {size}"
+            );
+            let content = body["content"].as_str().unwrap();
+            assert!(!content.is_empty() && long.starts_with(content));
+        }
+    }
+
+    #[test]
+    fn test_trailing_slash_in_relay_url_is_ignored() {
+        let server = MockServer::start();
+        let url = format!(" {}// ", server.base_url());
+        let relay = RelayManager::new("node".into(), url, flume::unbounded().0).0;
+        let ok = |path: &'static str, body: &'static str| {
+            server.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            })
+        };
+        let mocks = [
+            ok("/v1/register", ""),
+            ok("/v1/revoke", ""),
+            ok("/v1/turn", r#"{"username":"u","password":"p","urls":[]}"#),
+            ok("/v1/feedback", ""),
+            ok("/v1/telemetry", ""),
+        ];
+
+        relay.register().unwrap();
+        relay.revoke_device("other".into()).unwrap();
+        relay.get_turn_credentials().unwrap();
+        relay.send_feedback("hello", "").unwrap();
+        relay.send_telemetry("{}").unwrap();
+        mocks.iter().for_each(|mock| mock.assert());
+    }
+
+    #[test]
+    fn test_uploads_are_signed() {
         let server = MockServer::start();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::init(dir.path()).unwrap());
@@ -625,7 +707,6 @@ mod tests {
             .0
             .with_identity(&key, store);
 
-        let logs = "é".repeat(100_000);
         let feedback = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/feedback")
@@ -634,7 +715,7 @@ mod tests {
                 .json_body(serde_json::json!({
                     "device_uuid": node_id,
                     "content": "hi",
-                    "logs": "é".repeat(MAX_LOG_BYTES / 2),
+                    "logs": "log",
                 }));
             then.status(200);
         });
@@ -646,7 +727,7 @@ mod tests {
             then.status(200);
         });
 
-        relay.send_feedback("hi", &logs).unwrap();
+        relay.send_feedback("hi", "log").unwrap();
         relay.send_telemetry("{}").unwrap();
 
         feedback.assert();

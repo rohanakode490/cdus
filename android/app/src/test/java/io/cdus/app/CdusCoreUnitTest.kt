@@ -48,5 +48,8 @@ class CdusCoreUnitTest {
         val errored = FileTransferManager.transfers[transferId]
         assertEquals(TransferStatus.ERROR, errored?.status)
         assertEquals("Connection reset", errored?.error)
+
+        FileTransferManager.markError(transferId, "Peer disconnected", paused = true)
+        assertEquals(TransferStatus.PAUSED, FileTransferManager.transfers[transferId]?.status)
     }
 }

@@ -130,7 +130,10 @@ pub enum IpcMessage {
         uuid: String,
     },
     PairingPin(String),
-    ConfirmPairing(bool),
+    ConfirmPairing {
+        node_id: String,
+        accepted: bool,
+    },
     PairingResult {
         success: bool,
         node_id: String,
@@ -152,6 +155,7 @@ pub enum IpcMessage {
         is_initiator: bool,
         remote_label: String,
         silent: bool,
+        node_id: String,
     },
     GetPairedDevices,
     PairedDevicesResponse(Vec<(String, String, Option<TransportType>)>),

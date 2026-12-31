@@ -9,6 +9,7 @@ use crate::relay::{RelayManager, SignalMessage};
 use crate::store::Store;
 use crate::turn_manager::TurnManager;
 use base64::{engine::general_purpose, Engine as _};
+use cdus_common::{IpcMessage, SyncMessage};
 use parking_lot::Mutex;
 use snow::{Builder, HandshakeState};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ struct Node {
     sync: Arc<SyncManager>,
     pairing: Arc<Mutex<Option<ActivePairingState>>>,
     relay_out: flume::Receiver<SignalMessage>,
+    ipc: flume::Receiver<IpcMessage>,
     _dir: TempDir,
 }
 
@@ -33,7 +35,7 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
     let store = Arc::new(Store::init(dir.path()).unwrap());
     let (real_id, key) = store.get_or_create_identity(dir.path()).unwrap();
     let id = claimed_id.map(str::to_string).unwrap_or(real_id);
-    let (tx, _rx) = flume::unbounded();
+    let (tx, ipc) = flume::unbounded();
     let (relay, relay_out) = RelayManager::new(id.clone(), "http://localhost".into(), tx.clone());
     let ftm = Arc::new(FileTransferManager::new(
         Arc::clone(&store),
@@ -62,6 +64,7 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
         sync,
         pairing,
         relay_out,
+        ipc,
         _dir: dir,
     }
 }
@@ -85,6 +88,15 @@ fn saved_key(a: &Node, id: &str) -> Vec<u8> {
 fn confirmed(n: &Node) -> bool {
     n.pairing
         .lock()
+        .as_ref()
+        .is_some_and(|s| *s.confirmed.lock() == Some(true))
+}
+
+/// Also finds pairings that need no answer and so are not on screen.
+fn confirmed_for(n: &Node, peer: &Node) -> bool {
+    let slot = n.pm.relay_slot(&peer.id);
+    let state = slot.lock();
+    state
         .as_ref()
         .is_some_and(|s| *s.confirmed.lock() == Some(true))
 }
@@ -186,7 +198,7 @@ fn relay_ik_from_the_real_friend_is_still_auto_confirmed() {
     ));
     send(&victim, &friend.id, msg);
 
-    assert!(confirmed(&victim));
+    assert!(confirmed_for(&victim, &friend));
 }
 
 #[test]
@@ -379,7 +391,7 @@ fn qr_scan_over_the_relay_confirms_the_real_device_on_both_sides() {
     forward(&shown, &scanner);
     assert!(confirmed(&scanner));
     forward(&scanner, &shown);
-    assert!(confirmed(&shown));
+    assert!(confirmed_for(&shown, &scanner));
 }
 
 #[test]
@@ -402,4 +414,526 @@ fn qr_scan_over_wifi_rejects_an_impostor() {
     thread::sleep(Duration::from_secs(1));
 
     assert_eq!(shown_pin(&scanner), None);
+}
+
+// Only one unknown device may be on screen: Accept confirms whatever is there.
+
+fn listen(n: &Node) {
+    let pm = Arc::clone(&n.pm);
+    thread::spawn(move || pm.start_listener());
+    thread::sleep(Duration::from_millis(100));
+}
+
+fn eventually(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if check() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out: {what}");
+}
+
+fn on_screen(n: &Node) -> Option<String> {
+    n.pairing.lock().as_ref().map(|s| s.remote_id.clone())
+}
+
+fn connect(from: &Node, to: &Node, port: u16) {
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    assert!(from.pm.initiate_pairing(addr, Some(to.id.clone())));
+}
+
+/// Fails instead of hanging when the call never returns.
+fn returns(what: &str, call: impl FnOnce() + Send + 'static) {
+    let (done, wait) = flume::bounded(1);
+    thread::spawn(move || {
+        call();
+        let _ = done.send(());
+    });
+    wait.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("deadlock: {what}"));
+}
+
+fn deliver(victim: &Node, from: &str, signal: RelaySignal) {
+    let pm = Arc::clone(&victim.pm);
+    let from = from.to_string();
+    returns("relay message", move || {
+        pm.handle_relay_message(from, serde_json::to_vec(&signal).unwrap())
+    });
+}
+
+fn ik_request(victim: &Node, friend: &Node) -> Vec<u8> {
+    let mut noise = builder("Noise_IK_25519_ChaChaPoly_BLAKE2s", &friend.key)
+        .remote_public_key(&victim.store.get_local_static_key().unwrap())
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0x01];
+    msg.extend(write(
+        &mut noise,
+        &payload(&friend.id, HandshakeIntent::Reconnect),
+    ));
+    msg
+}
+
+#[test]
+fn pending_pairing_is_not_replaced_by_another_device() {
+    let victim = node(6041, None);
+    let first = node(6042, None);
+    let second = node(6043, None);
+    listen(&victim);
+    listen(&second);
+    connect(&first, &victim, 6041);
+    eventually("first request", || on_screen(&victim).is_some());
+
+    connect(&second, &victim, 6041);
+    connect(&victim, &second, 6043);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(on_screen(&victim), Some(first.id.clone()), "direct");
+
+    let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &second.key)
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0x00];
+    msg.extend(write(&mut noise, &[1; 32]));
+    deliver(&victim, &second.id, RelaySignal::Noise(msg));
+    victim.pm.initiate_remote_pairing(second.id.clone());
+    assert_eq!(on_screen(&victim), Some(first.id.clone()), "relay");
+}
+
+#[test]
+fn trusted_devices_reconnect_while_a_pairing_is_pending() {
+    let victim = node(6051, None);
+    let stranger = node(6052, None);
+    let friend = node(6053, None);
+    pair(&victim, &friend);
+    pair(&friend, &victim);
+    listen(&victim);
+    connect(&stranger, &victim, 6051);
+    eventually("request", || on_screen(&victim).is_some());
+
+    deliver(
+        &victim,
+        &friend.id,
+        RelaySignal::Noise(ik_request(&victim, &friend)),
+    );
+    next_reply(&victim);
+    connect(&friend, &victim, 6051);
+    eventually("reconnect", || victim.sync.is_connected(&friend.id));
+    assert_eq!(on_screen(&victim), Some(stranger.id.clone()));
+}
+
+#[test]
+fn unanswered_pairing_expires() {
+    let victim = node(6061, None);
+    let stranger = node(6062, None);
+    listen(&victim);
+    connect(&stranger, &victim, 6061);
+    eventually("request", || on_screen(&victim).is_some());
+    thread::sleep(crate::pairing::PAIRING_TIMEOUT);
+    eventually("expiry", || on_screen(&victim).is_none());
+
+    // Over the relay the peer can also stall after the user accepted.
+    victim.pm.initiate_remote_pairing(stranger.id.clone());
+    *victim.pairing.lock().as_ref().unwrap().confirmed.lock() = Some(true);
+    thread::sleep(crate::pairing::PAIRING_TIMEOUT);
+    eventually("relay expiry", || on_screen(&victim).is_none());
+}
+
+#[test]
+fn relay_signals_do_not_deadlock_pairing() {
+    // The one that gives way when it gets something else than an answer.
+    let (mut victim, mut peer) = (node(6071, None), node(6072, None));
+    if victim.id > peer.id {
+        std::mem::swap(&mut victim, &mut peer);
+    }
+    let candidate = || RelaySignal::TurnCandidate {
+        relayed_addr: "127.0.0.1:9".parse().unwrap(),
+    };
+    victim.pm.initiate_remote_pairing(peer.id.clone());
+
+    // The peer accepted first: this side has still to answer.
+    deliver(&victim, &peer.id, candidate());
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
+
+    deliver(&victim, &peer.id, RelaySignal::Noise(vec![7; 60]));
+    assert_eq!(on_screen(&victim), None);
+
+    victim.pm.initiate_remote_pairing(peer.id.clone());
+    *victim.pairing.lock().as_ref().unwrap().confirmed.lock() = Some(true);
+    deliver(&victim, &peer.id, candidate());
+    assert_eq!(on_screen(&victim), None);
+}
+
+#[test]
+fn reconnect_request_replaces_our_unanswered_one() {
+    let victim = node(6081, None);
+    let friend = node(6082, None);
+    pair(&victim, &friend);
+    pair(&friend, &victim);
+    // Which of the two gives way depends on the node IDs.
+    let (yields, asks) = if victim.id < friend.id {
+        (&victim, &friend)
+    } else {
+        (&friend, &victim)
+    };
+    yields.pm.reconnect_known_device(asks.id.clone());
+    next_reply(yields);
+
+    deliver(
+        yields,
+        &asks.id,
+        RelaySignal::Noise(ik_request(yields, asks)),
+    );
+    next_reply(yields);
+}
+
+#[test]
+fn pairing_error_counts_only_from_the_device_it_concerns() {
+    let victim = node(6091, None);
+    let friend = node(6092, None);
+    let peer = node(6093, None);
+    pair(&victim, &friend);
+    victim.pm.initiate_remote_pairing(peer.id.clone());
+    let stale = |id: &str| RelaySignal::PairingError {
+        node_id: id.into(),
+        message: "stale".into(),
+    };
+    let reported = || {
+        victim
+            .ipc
+            .try_iter()
+            .any(|m| matches!(m, IpcMessage::StalePairing { node_id, .. } if node_id == friend.id))
+    };
+
+    deliver(&victim, "stranger", stale(&friend.id));
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
+    assert!(!reported(), "stranger reported a friend as stale");
+
+    deliver(&victim, &friend.id, stale(&friend.id));
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
+    assert!(reported());
+
+    deliver(&victim, &peer.id, stale(&peer.id));
+    assert_eq!(on_screen(&victim), None);
+}
+
+#[test]
+fn large_clipboard_crosses_a_session_in_both_directions() {
+    let a = node(6101, None);
+    let b = node(6102, None);
+    pair(&a, &b);
+    pair(&b, &a);
+    listen(&b);
+    connect(&a, &b, 6102);
+    eventually("session", || {
+        a.sync.is_connected(&b.id) && b.sync.is_connected(&a.id)
+    });
+
+    // Both at once, and larger than the socket buffers.
+    let text = |c: &str| c.repeat(12 << 20);
+    let clip = |content| SyncMessage::ClipboardUpdate {
+        content,
+        timestamp: 1,
+    };
+    // Too large for the peer to accept: skipped, and the session goes on.
+    a.sync.send_to_peer(&b.id, clip("x".repeat(17 << 20)));
+    let start = std::time::Instant::now();
+    a.sync.send_to_peer(&b.id, clip(text("a")));
+    b.sync.send_to_peer(&a.id, clip(text("b")));
+
+    let received = |n: &Node| loop {
+        match n.ipc.recv_timeout(Duration::from_secs(60)) {
+            Ok(IpcMessage::SetClipboard { content, .. }) => return content,
+            Ok(IpcMessage::PeerDisconnected { .. }) | Err(_) => panic!("session died"),
+            Ok(_) => {}
+        }
+    };
+    assert!(received(&b) == text("a"));
+    assert!(received(&a) == text("b"));
+    println!("12 MiB both ways: {:?}", start.elapsed());
+    assert!(a.sync.is_connected(&b.id) && b.sync.is_connected(&a.id));
+}
+
+#[test]
+fn connecting_sends_only_a_clipboard_that_may_be_shared() {
+    for (i, (local_only, sync, deleted)) in [
+        (false, "true", false),
+        (true, "true", false),
+        (false, "false", false),
+        // Its flag is gone with it.
+        (true, "true", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let port = 6211 + 2 * i as u16;
+        let a = node(port, None);
+        let b = node(port + 1, None);
+        pair(&a, &b);
+        pair(&b, &a);
+        let hash = a.store.append_event(b"text", "Local").unwrap();
+        a.store
+            .mark_event_local_only_by_hash(&hash, local_only)
+            .unwrap();
+        if deleted {
+            a.store.clear_events().unwrap();
+        }
+        a.store.set_state("last_sync_timestamp", "1").unwrap();
+        a.store.set_state("last_clipboard_content", "text").unwrap();
+        a.store.set_setting("sync_enabled", sync, 1).unwrap();
+        listen(&b);
+        connect(&a, &b, port + 1);
+        eventually("session", || a.sync.is_connected(&b.id));
+
+        // Whatever is sent on connection arrives before this.
+        let key = "last".to_string();
+        a.sync
+            .send_to_peer(&b.id, SyncMessage::NotificationDismiss { key });
+        let mut sent = false;
+        loop {
+            match b.ipc.recv_timeout(Duration::from_secs(5)).unwrap() {
+                IpcMessage::SetClipboard { .. } => sent = true,
+                IpcMessage::NotificationDismissed { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(sent, i == 0, "case {i}");
+    }
+}
+
+#[test]
+fn an_answer_counts_only_for_the_pairing_it_was_given_to() {
+    let victim = node(6221, None);
+    let peer = node(6222, None);
+    victim.pm.initiate_remote_pairing(peer.id.clone());
+    let answer = || {
+        let slot = victim.pairing.lock();
+        let answer = *slot.as_ref().unwrap().confirmed.lock();
+        answer
+    };
+
+    assert!(!victim.pm.answer_pairing("other", true));
+    assert_eq!(answer(), None);
+    // Nobody can have compared a PIN that is not there yet.
+    assert!(!victim.pm.answer_pairing(&peer.id, true));
+    assert_eq!(answer(), None);
+    victim.pairing.lock().as_mut().unwrap().pin = "1234".into();
+    assert!(victim.pm.answer_pairing(&peer.id, true));
+    assert_eq!(answer(), Some(true));
+}
+
+#[test]
+fn trickling_device_cannot_hold_the_screen() {
+    use std::io::Write;
+    let victim = node(6111, None);
+    let stranger = node(6112, None);
+    listen(&victim);
+    let stream = std::net::TcpStream::connect("127.0.0.1:6111").unwrap();
+    let (mut ws, _) = tungstenite::client("ws://127.0.0.1:6111/pairing", stream).unwrap();
+    let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &stranger.key)
+        .build_initiator()
+        .unwrap();
+    let key = stranger.store.get_local_static_key().unwrap();
+    let mut commit = blake3::Hasher::new_derive_key("cdus-v1-sas-commit");
+    commit.update(&[7; 32]).update(&key);
+    let mut first = vec![0x00];
+    first.extend(write(&mut noise, commit.finalize().as_bytes()));
+    ws.send(tungstenite::Message::Binary(first)).unwrap();
+    let reply = ws.read().unwrap().into_data();
+    noise.read_message(&reply, &mut [0u8; 2048]).unwrap();
+    let last = last_payload(&stranger.id, Some(hex::encode([7u8; 32])));
+    let last = write(&mut noise, &serde_json::to_vec(&last).unwrap());
+    ws.send(tungstenite::Message::Binary(last)).unwrap();
+    eventually("request", || on_screen(&victim).is_some());
+
+    // A frame that never ends, one byte at a time.
+    let mut raw = ws.get_ref().try_clone().unwrap();
+    raw.write_all(&[0x82, 0xFF, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 2, 3, 4])
+        .unwrap();
+    thread::spawn(move || {
+        while raw.write_all(&[0]).is_ok() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert!(victim.pm.answer_pairing(&stranger.id, false));
+    eventually("decline", || on_screen(&victim).is_none());
+}
+
+#[test]
+fn unfinished_relay_handshake_blocks_nobody() {
+    let victim = node(6121, None);
+    let stranger = node(6122, None);
+    let peer = node(6123, None);
+    let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &stranger.key)
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0x00];
+    msg.extend(write(&mut noise, &[1; 32]));
+    deliver(&victim, &stranger.id, RelaySignal::Noise(msg));
+    next_reply(&victim);
+    assert_eq!(on_screen(&victim), None, "there is no PIN to show yet");
+
+    peer.pm.initiate_remote_pairing(victim.id.clone());
+    forward(&peer, &victim);
+    forward(&victim, &peer);
+    forward(&peer, &victim);
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
+    assert_eq!(shown_pin(&victim), shown_pin(&peer));
+}
+
+#[test]
+fn unfinished_relay_handshakes_do_not_pile_up() {
+    let victim = node(6131, None);
+    let peer = node(6132, None);
+    for i in 0..200 {
+        let mut noise = builder("Noise_XX_25519_ChaChaPoly_BLAKE2s", &peer.key)
+            .build_initiator()
+            .unwrap();
+        let mut msg = vec![0x00];
+        msg.extend(write(&mut noise, &[1; 32]));
+        send(&victim, &format!("stranger-{i}"), msg);
+    }
+    assert!(victim.pm.relay_slot_count() <= 64);
+
+    peer.pm.initiate_remote_pairing(victim.id.clone());
+    victim.relay_out.drain();
+    forward(&peer, &victim);
+    forward(&victim, &peer);
+    forward(&peer, &victim);
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
+}
+
+/// XX pairing over the relay by a device that offers this QR secret.
+fn pair_with_secret(victim: &Node, peer: &Node, secret: Option<&str>) {
+    let key = peer.store.get_local_static_key().unwrap();
+    let mut commit = blake3::Hasher::new_derive_key("cdus-v1-sas-commit");
+    commit.update(&[7; 32]).update(&key);
+    let mut last = last_payload(&peer.id, Some(hex::encode([7u8; 32])));
+    last["oob_secret"] = secret.into();
+    relay_xx(victim, peer, commit.finalize().as_bytes(), last);
+}
+
+#[test]
+fn stranger_cannot_cancel_a_qr_pairing() {
+    let shown = node(6141, None);
+    let stranger = node(6142, None);
+    let guesser = node(6143, None);
+    let scanner = node(6144, None);
+    let thief = node(6145, None);
+    let qr = shown.pm.generate_qr_payload().unwrap();
+    let secret = shown.pm.parse_qr_payload(&qr).unwrap().1;
+
+    pair_with_secret(&shown, &stranger, None);
+    assert!(!confirmed_for(&shown, &stranger));
+    let on_top = shown.pairing.lock().as_ref().map(|s| s.silent);
+    assert_eq!(on_top, Some(false), "the user has to see and answer it");
+    pair_with_secret(&shown, &guesser, Some("00"));
+    assert!(!confirmed_for(&shown, &guesser));
+
+    // Still works, although the stranger waits for an answer.
+    scanner.pm.pair_with_qr(qr).unwrap();
+    shown.relay_out.drain();
+    forward(&scanner, &shown);
+    forward(&shown, &scanner);
+    forward(&scanner, &shown);
+    assert!(confirmed(&scanner));
+    assert!(confirmed_for(&shown, &scanner));
+
+    shown.relay_out.drain();
+    pair_with_secret(&shown, &thief, Some(&secret));
+    assert!(!confirmed_for(&shown, &thief), "secret used twice");
+}
+
+#[test]
+fn simultaneous_reconnects_end_in_one_handshake() {
+    let a = node(6151, None);
+    let b = node(6152, None);
+    pair(&a, &b);
+    pair(&b, &a);
+    a.pm.reconnect_known_device(b.id.clone());
+    b.pm.reconnect_known_device(a.id.clone());
+    let sent = |n: &Node| RelaySignal::Noise(next_reply(n));
+    let (from_a, from_b) = (sent(&a), sent(&b));
+    deliver(&b, &a.id, from_a);
+    deliver(&a, &b.id, from_b);
+
+    let (one, other) = if a.relay_out.is_empty() {
+        (&b, &a)
+    } else {
+        (&a, &b)
+    };
+    deliver(other, &one.id, sent(one));
+    let finished = |n: &Node, peer: &Node| {
+        let slot = n.pm.relay_slot(&peer.id);
+        let state = slot.lock();
+        state.as_ref().is_some_and(|s| {
+            let noise = s.handshake.lock();
+            noise.as_ref().is_some_and(|n| n.is_handshake_finished())
+        })
+    };
+    assert!(finished(one, other) && finished(other, one));
+    assert!(other.relay_out.is_empty(), "both gave way");
+}
+
+#[test]
+fn revoked_device_cannot_connect() {
+    let victim = node(6161, None);
+    let revoked = node(6162, None);
+    victim.store.record_revoked_device(&revoked.id, 1).unwrap();
+    listen(&victim);
+    connect(&revoked, &victim, 6161);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(on_screen(&victim), None);
+
+    let locked = node(6163, None);
+    let peer = node(6164, None);
+    locked.store.record_revoked_device(&locked.id, 1).unwrap();
+    listen(&locked);
+    connect(&peer, &locked, 6163);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(on_screen(&locked), None);
+}
+
+#[test]
+fn two_users_can_ask_each_other_at_once() {
+    let (one, other) = (node(6231, None), node(6232, None));
+    one.pm.initiate_remote_pairing(other.id.clone());
+    other.pm.initiate_remote_pairing(one.id.clone());
+    // Both requests cross, then whoever has something to say goes on.
+    forward(&one, &other);
+    forward(&other, &one);
+    for _ in 0..4 {
+        for (from, to) in [(&one, &other), (&other, &one)] {
+            while let Ok(msg) = from.relay_out.try_recv() {
+                let bytes = general_purpose::STANDARD.decode(msg.payload).unwrap();
+                to.pm.handle_relay_message(from.id.clone(), bytes);
+            }
+        }
+    }
+    let pin = shown_pin(&one).unwrap();
+    assert_eq!(pin.len(), 4);
+    assert_eq!(shown_pin(&other), Some(pin));
+}
+
+#[test]
+fn a_scanned_qr_code_survives_a_connection_to_another_device() {
+    let scanner = node(6241, None);
+    let shown = node(6242, None);
+    let other = node(6243, None);
+    let impostor = node(6244, Some(&shown.id));
+    listen(&other);
+    listen(&impostor);
+    scanner
+        .pm
+        .pair_with_qr(shown.pm.generate_qr_payload().unwrap())
+        .unwrap();
+    *scanner.pairing.lock() = None; // drop the relay attempt
+    connect(&scanner, &other, 6243);
+    eventually("other", || on_screen(&scanner) == Some(other.id.clone()));
+    *scanner.pairing.lock() = None;
+
+    connect(&scanner, &impostor, 6244);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(on_screen(&scanner), None);
 }

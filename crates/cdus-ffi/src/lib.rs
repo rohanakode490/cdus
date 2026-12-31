@@ -1,9 +1,13 @@
 uniffi::setup_scaffolding!();
 
 use cdus_agent::file_transfer::FileTransferManager;
-use cdus_common::{IpcMessage, ProgressEvent, SyncMessage};
+use cdus_common::{IpcMessage, NoteRecord, ProgressEvent, SyncMessage};
 use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{error, info};
 
 #[uniffi::export]
@@ -14,7 +18,8 @@ pub fn init_logging() {
         use tracing_subscriber::Registry;
 
         let android_layer = tracing_android::layer("CDUS-Rust").ok();
-        Registry::default().with(android_layer).init();
+        // Fails if the service was restarted in the same process.
+        let _ = Registry::default().with(android_layer).try_init();
         info!("Rust logging initialized for Android");
     }
 }
@@ -72,6 +77,18 @@ pub struct FfiNote {
     pub updated_at: u64,
 }
 
+impl From<NoteRecord> for FfiNote {
+    fn from(note: NoteRecord) -> Self {
+        Self {
+            doc_id: note.doc_id,
+            title: note.title,
+            content: note.content,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+        }
+    }
+}
+
 #[uniffi::export(callback_interface)]
 pub trait NoteListener: Send + Sync {
     fn on_note_updated(&self, note: FfiNote);
@@ -107,7 +124,8 @@ pub trait FileTransferListener: Send + Sync {
     );
     fn on_transfer_progress(&self, transfer_id: String, progress: f32);
     fn on_transfer_complete(&self, transfer_id: String, dest_path: String);
-    fn on_transfer_error(&self, transfer_id: String, error: String);
+    /// `paused`: the transfer can be resumed.
+    fn on_transfer_error(&self, transfer_id: String, error: String, paused: bool);
     fn on_peer_accepted(&self, node_id: String, transfer_id: String);
     fn on_peer_rejected(&self, node_id: String, transfer_id: String);
     fn on_peer_disconnected(&self, node_id: String);
@@ -123,41 +141,54 @@ pub trait FileTransferListener: Send + Sync {
     fn on_stale_pairing(&self, node_id: String, label: String);
     fn on_transfer_state_changed(&self, transfer_id: String, state: String);
     fn on_relay_status_changed(&self, connected: bool, error: Option<String>);
+    fn on_setting_changed(&self, key: String, value: String);
+    /// This device was revoked: it has no paired devices any more.
+    fn on_local_device_revoked(&self);
 }
 
-static CLIPBOARD_LISTENER: Lazy<Mutex<Option<Box<dyn ClipboardListener>>>> =
-    Lazy::new(|| Mutex::new(None));
-static FILE_TRANSFER_LISTENER: Lazy<Mutex<Option<Box<dyn FileTransferListener>>>> =
-    Lazy::new(|| Mutex::new(None));
+type Listener<T> = Mutex<Option<Arc<T>>>;
+
+static CLIPBOARD_LISTENER: Listener<dyn ClipboardListener> = Mutex::new(None);
+static FILE_TRANSFER_LISTENER: Listener<dyn FileTransferListener> = Mutex::new(None);
 
 #[uniffi::export(callback_interface)]
 pub trait NotificationListener: Send + Sync {
     fn on_remote_dismiss_request(&self, key: String);
 }
 
-static NOTIFICATION_LISTENER: Lazy<Mutex<Option<Box<dyn NotificationListener>>>> =
-    Lazy::new(|| Mutex::new(None));
+static NOTIFICATION_LISTENER: Listener<dyn NotificationListener> = Mutex::new(None);
+static NOTE_LISTENER: Listener<dyn NoteListener> = Mutex::new(None);
 
-static NOTE_LISTENER: Lazy<Mutex<Option<Box<dyn NoteListener>>>> = Lazy::new(|| Mutex::new(None));
+/// Calls Kotlin without holding a lock, so that it may call back. An exception there arrives
+/// here as a panic, which must not end the thread that forwards the events.
+fn notify<T: ?Sized>(listener: &Listener<T>, call: impl FnOnce(&T)) {
+    let Some(listener) = listener.lock().unwrap().clone() else {
+        return;
+    };
+    let call = std::panic::AssertUnwindSafe(|| call(&listener));
+    if std::panic::catch_unwind(call).is_err() {
+        error!("FFI: A listener failed");
+    }
+}
 
 #[uniffi::export]
 pub fn set_note_listener(listener: Box<dyn NoteListener>) {
-    *NOTE_LISTENER.lock().unwrap() = Some(listener);
+    *NOTE_LISTENER.lock().unwrap() = Some(Arc::from(listener));
 }
 
 #[uniffi::export]
 pub fn set_notification_listener(listener: Box<dyn NotificationListener>) {
-    *NOTIFICATION_LISTENER.lock().unwrap() = Some(listener);
+    *NOTIFICATION_LISTENER.lock().unwrap() = Some(Arc::from(listener));
 }
 
 #[uniffi::export]
 pub fn set_clipboard_listener(listener: Box<dyn ClipboardListener>) {
-    *CLIPBOARD_LISTENER.lock().unwrap() = Some(listener);
+    *CLIPBOARD_LISTENER.lock().unwrap() = Some(Arc::from(listener));
 }
 
 #[uniffi::export]
 pub fn set_file_transfer_listener(listener: Box<dyn FileTransferListener>) {
-    *FILE_TRANSFER_LISTENER.lock().unwrap() = Some(listener);
+    *FILE_TRANSFER_LISTENER.lock().unwrap() = Some(Arc::from(listener));
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -167,22 +198,25 @@ pub struct PairingStatus {
     pub remote_label: String,
     pub is_initiator: bool,
     pub silent: bool,
+    pub node_id: String,
 }
 
 // Global instances for mobile use
 static MDNS: Lazy<Arc<cdus_agent::mdns::MdnsManager>> =
     Lazy::new(|| Arc::new(cdus_agent::mdns::MdnsManager::new()));
 
-static DISCOVERED: Lazy<Arc<Mutex<Vec<DiscoveredDevice>>>> =
-    Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
+/// Node ID, label, OS, IPs and port: as the daemon loop keeps them.
+type Device = (String, String, String, Vec<String>, u16);
+
+static DISCOVERED: Lazy<Arc<parking_lot::Mutex<Vec<Device>>>> = Lazy::new(Default::default);
 
 #[allow(clippy::type_complexity)]
 static PEER_MAP: Lazy<
-    Arc<Mutex<std::collections::HashMap<String, (DiscoveredDevice, std::time::Instant)>>>,
-> = Lazy::new(|| Arc::new(Mutex::new(std::collections::HashMap::new())));
+    Arc<parking_lot::Mutex<HashMap<String, (String, String, Vec<String>, u16, Instant)>>>,
+> = Lazy::new(Default::default);
 
-static LOCAL_NODE_ID: Lazy<std::sync::Mutex<String>> =
-    Lazy::new(|| std::sync::Mutex::new(String::new()));
+/// Empty until the core runs.
+static LOCAL_NODE_ID: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
 
 static ACTIVE_PAIRING: Lazy<
     Arc<parking_lot::Mutex<Option<cdus_agent::pairing::ActivePairingState>>>,
@@ -204,582 +238,284 @@ static RELAY_MANAGER: Lazy<Mutex<Option<Arc<cdus_agent::relay::RelayManager>>>> 
 
 static AGENT_TX: Lazy<Mutex<Option<flume::Sender<IpcMessage>>>> = Lazy::new(|| Mutex::new(None));
 
+// Tests must not take the port or the relay of a real agent.
+const PORT: u16 = if cfg!(test) { 0 } else { 5200 };
+const RELAY_URL: &str = if cfg!(test) {
+    "http://127.0.0.1:1"
+} else {
+    cdus_agent::relay::DEFAULT_RELAY_URL
+};
+
+/// Starts the core. It runs until the process ends, so later calls only return its identity:
+/// Android may restart the service that calls this.
 #[uniffi::export]
 pub fn init_core(data_dir: String, device_name: String) -> String {
-    let path = std::path::Path::new(&data_dir);
-    if let Err(e) = std::fs::create_dir_all(path) {
-        return format!("error:Failed to create directory: {}", e);
-    }
-
-    match cdus_agent::store::Store::init(path) {
-        Ok(store) => {
-            let store = Arc::new(store);
-            *STORE.lock().unwrap() = Some(Arc::clone(&store));
-
-            // Set device name if provided
-            if !device_name.is_empty() {
-                let _ = store.set_state("device_name", &device_name);
-            }
-
-            match store.get_or_create_identity(path) {
-                Ok((node_id, private_key)) => {
-                    *LOCAL_NODE_ID.lock().unwrap() = node_id.clone();
-
-                    // Populate PEER_MAP from store for paired devices to enable reconnection after restart
-                    if let Ok(paired_devices) = store.get_paired_devices() {
-                        let mut map = PEER_MAP.lock().unwrap();
-                        for record in paired_devices {
-                            if let (Some(ips), Some(port)) =
-                                (record.last_known_ips, record.last_known_port)
-                            {
-                                let device = DiscoveredDevice {
-                                    node_id: record.node_id.clone(),
-                                    label: record.label,
-                                    os: "Unknown".to_string(),
-                                    ips,
-                                    port,
-                                };
-                                map.insert(
-                                    record.node_id,
-                                    (
-                                        device,
-                                        std::time::Instant::now()
-                                            - std::time::Duration::from_secs(3600),
-                                    ),
-                                );
-                            }
-                        }
-                    }
-
-                    let label = store
-                        .get_state("device_name")
-                        .unwrap_or(None)
-                        .unwrap_or_else(|| "Android Device".to_string());
-
-                    let (tx, rx) = flume::unbounded();
-                    *AGENT_TX.lock().unwrap() = Some(tx.clone());
-
-                    let (p_tx, p_rx) = flume::unbounded();
-                    let transfer_manager =
-                        Arc::new(FileTransferManager::new(Arc::clone(&store), p_tx));
-                    *TRANSFER_MANAGER.lock().unwrap() = Some(Arc::clone(&transfer_manager));
-
-                    // Forward progress events to listeners
-                    std::thread::spawn(move || {
-                        while let Ok(event) = p_rx.recv() {
-                            if let Some(listener) = FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                            {
-                                match event {
-                                    ProgressEvent::Started {
-                                        transfer_id,
-                                        file_name,
-                                        total_bytes,
-                                        is_outgoing,
-                                    } => {
-                                        if is_outgoing {
-                                            listener.on_outgoing_transfer_started(
-                                                transfer_id.clone(),
-                                                file_name,
-                                                total_bytes,
-                                            );
-                                        } else {
-                                            listener.on_incoming_transfer_started(
-                                                transfer_id.clone(),
-                                                file_name,
-                                                total_bytes,
-                                            );
-                                        }
-                                        listener.on_transfer_state_changed(
-                                            transfer_id,
-                                            "started".to_string(),
-                                        );
-                                    }
-                                    ProgressEvent::Progress {
-                                        transfer_id,
-                                        bytes_confirmed,
-                                        total_bytes,
-                                    } => {
-                                        let progress = if total_bytes > 0 {
-                                            (bytes_confirmed as f32 / total_bytes as f32) * 100.0
-                                        } else {
-                                            0.0
-                                        };
-                                        listener.on_transfer_progress(transfer_id, progress);
-                                    }
-                                    ProgressEvent::Complete {
-                                        transfer_id,
-                                        dest_path,
-                                    } => {
-                                        listener.on_transfer_complete(
-                                            transfer_id.clone(),
-                                            dest_path.to_string_lossy().to_string(),
-                                        );
-                                        listener.on_transfer_state_changed(
-                                            transfer_id,
-                                            "completed".to_string(),
-                                        );
-                                    }
-                                    ProgressEvent::Failed {
-                                        transfer_id,
-                                        reason,
-                                    } => {
-                                        listener.on_transfer_error(transfer_id.clone(), reason);
-                                        listener.on_transfer_state_changed(
-                                            transfer_id,
-                                            "failed".to_string(),
-                                        );
-                                    }
-                                    ProgressEvent::IncomingRequest {
-                                        transfer_id,
-                                        node_id,
-                                        file_name,
-                                        total_bytes,
-                                        sender_label,
-                                    } => {
-                                        listener.on_incoming_request(
-                                            node_id,
-                                            transfer_id,
-                                            file_name,
-                                            total_bytes,
-                                            sender_label,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    });
-
-                    // Initialize Relay Manager with a default URL for now
-                    let relay_url = if cfg!(target_os = "android") {
-                        "http://10.0.2.2:8080".to_string()
-                    } else {
-                        "http://localhost:8080".to_string()
-                    };
-                    let (relay, relay_rx) = cdus_agent::relay::RelayManager::new(
-                        node_id.clone(),
-                        relay_url,
-                        tx.clone(),
-                    );
-                    let relay = Arc::new(relay.with_identity(&private_key, Arc::clone(&store)));
-                    *RELAY_MANAGER.lock().unwrap() = Some(Arc::clone(&relay));
-
-                    // Auto-start relay signaling loop
-                    let relay_clone = Arc::clone(&relay);
-                    std::thread::spawn(move || {
-                        info!("FFI: Auto-connecting to relay...");
-                        if let Err(e) = relay_clone.register() {
-                            error!("FFI: Failed to register with relay: {}", e);
-                        }
-                        relay_clone.start_signaling_loop(relay_rx);
-                    });
-
-                    // Initialize Turn Manager
-                    let turn = Arc::new(
-                        cdus_agent::turn_manager::TurnManager::new()
-                            .expect("Failed to init TurnManager"),
-                    );
-
-                    // Initialize Libp2p Manager
-                    let libp2p_manager = Arc::new(
-                        cdus_agent::libp2p_manager::Libp2pManager::new_with_download_dir(
-                            private_key.clone(),
-                            tx.clone(),
-                            Arc::clone(&store),
-                            Arc::clone(&transfer_manager),
-                            Some(std::path::PathBuf::from(data_dir.clone())),
-                        )
-                        .expect("Failed to initialize Libp2pManager"),
-                    );
-                    let libp2p_sync_tx = libp2p_manager.get_sync_tx();
-                    *LIBP2P_MANAGER.lock().unwrap() = Some(Arc::clone(&libp2p_manager));
-
-                    let sync_manager = Arc::new(cdus_agent::pairing::SyncManager::new());
-                    sync_manager.add_peer(
-                        "libp2p_broadcast".to_string(),
-                        libp2p_sync_tx,
-                        cdus_common::TransportType::P2p,
-                    );
-
-                    libp2p_manager.start(Arc::clone(&sync_manager));
-
-                    // Setup Pairing Manager
-                    let pm = cdus_agent::pairing::PairingManager::new(
-                        Arc::clone(&store),
-                        tx.clone(),
-                        node_id.clone(),
-                        private_key,
-                        5200,
-                        Arc::clone(&*ACTIVE_PAIRING),
-                        sync_manager,
-                        relay,
-                        turn,
-                        Arc::clone(&libp2p_manager),
-                    );
-
-                    let pm = Arc::new(pm);
-                    let pm_clone = Arc::clone(&pm);
-                    std::thread::spawn(move || {
-                        pm_clone.start_listener();
-                    });
-                    let pm_reconnect = Arc::clone(&pm);
-                    std::thread::spawn(move || {
-                        pm_reconnect.start_auto_reconnect_loop();
-                    });
-
-                    *PAIRING_MANAGER.lock().unwrap() = Some(pm);
-
-                    // Register and start mDNS discovery at startup
-                    MDNS.register_device(&node_id, &label, 5200);
-                    MDNS.start_discovery(tx.clone());
-
-                    // Background thread to drain messages and notify listeners
-                    std::thread::spawn(move || {
-                        while let Ok(msg) = rx.recv() {
-                            match msg {
-                                IpcMessage::SetClipboard {
-                                    content,
-                                    timestamp,
-                                    source,
-                                } => {
-                                    if content.trim().is_empty() {
-                                        continue;
-                                    }
-                                    let mut should_apply = true;
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        if let Ok(Some(last_ts_str)) =
-                                            store.get_state("last_sync_timestamp")
-                                        {
-                                            if let Ok(last_ts) = last_ts_str.parse::<u64>() {
-                                                if timestamp <= last_ts {
-                                                    should_apply = false;
-                                                    info!("FFI: Ignoring outdated SetClipboard request from peer (timestamp: {}, last: {})", timestamp, last_ts);
-                                                }
-                                            }
-                                        }
-
-                                        if should_apply {
-                                            let _ = store.append_event(content.as_bytes(), &source);
-                                            let _ = store.set_state(
-                                                "last_sync_timestamp",
-                                                &timestamp.to_string(),
-                                            );
-                                            let _ =
-                                                store.set_state("last_clipboard_content", &content);
-                                        }
-                                    }
-                                    if should_apply {
-                                        if let Some(listener) =
-                                            CLIPBOARD_LISTENER.lock().unwrap().as_ref()
-                                        {
-                                            listener.on_clipboard_update(content, source);
-                                        }
-                                    }
-                                }
-                                IpcMessage::DeviceDiscovered {
-                                    node_id,
-                                    label,
-                                    os,
-                                    ips,
-                                    port,
-                                } => {
-                                    let local_id = LOCAL_NODE_ID.lock().unwrap().clone();
-                                    if !local_id.is_empty() && node_id == local_id {
-                                        continue;
-                                    }
-
-                                    let device = DiscoveredDevice {
-                                        node_id: node_id.clone(),
-                                        label: label.clone(),
-                                        os: os.clone(),
-                                        ips: ips.clone(),
-                                        port,
-                                    };
-
-                                    // Update global peer map (always, even if paired)
-                                    {
-                                        let mut map = PEER_MAP.lock().unwrap();
-                                        map.insert(
-                                            node_id.clone(),
-                                            (device.clone(), std::time::Instant::now()),
-                                        );
-                                    }
-
-                                    // Persist network info for paired devices
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        if let Ok(true) = store.is_device_paired(&node_id) {
-                                            let _ = store.update_paired_device_network_info(
-                                                &node_id, &ips, port,
-                                            );
-                                        }
-                                    }
-
-                                    let mut list = DISCOVERED.lock().unwrap();
-                                    if !list.iter().any(|d| d.node_id == node_id) {
-                                        // If already paired, we don't add to discovered list
-                                        if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                            if let Ok(true) = store.is_device_paired(&node_id) {
-                                                continue;
-                                            }
-                                        }
-
-                                        info!(
-                                            "FFI: Discovered device: {} ({}) at {:?}:{}",
-                                            label, node_id, ips, port
-                                        );
-                                        list.push(device);
-                                    }
-                                }
-                                IpcMessage::DeviceLost { node_id } => {
-                                    let mut list = DISCOVERED.lock().unwrap();
-                                    list.retain(|d| !d.node_id.starts_with(&node_id));
-                                }
-                                IpcMessage::PeerConnected { node_id } => {
-                                    {
-                                        let mut list = DISCOVERED.lock().unwrap();
-                                        list.retain(|d| d.node_id != node_id);
-                                    }
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_peer_connected(node_id.clone());
-                                    }
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-                                            if let Ok(notes) = store.get_all_notes() {
-                                                for note_rec in notes {
-                                                    if let Ok(Some((_, data))) =
-                                                        store.get_note(&note_rec.doc_id)
-                                                    {
-                                                        if let Ok(mut note_doc) =
-                                                            cdus_agent::notes::AutomergeNote::load(
-                                                                &data,
-                                                            )
-                                                        {
-                                                            let mut sync_state =
-                                                                automerge::sync::State::new();
-                                                            if let Some(sync_message) = note_doc
-                                                                .generate_sync_message(
-                                                                    &mut sync_state,
-                                                                )
-                                                            {
-                                                                pm.sync_manager.send_to_peer(
-                                                                    &node_id,
-                                                                    SyncMessage::NoteSync {
-                                                                        doc_id: note_rec.doc_id,
-                                                                        sync_message,
-                                                                    },
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                IpcMessage::PeerDisconnected { node_id } => {
-                                    if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
-                                        tm.cancel_all_transfers_for_peer(&node_id);
-                                    }
-                                    if let Some(lm) = LIBP2P_MANAGER.lock().unwrap().as_ref() {
-                                        if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                                            lm.disconnect_peer(peer_id);
-                                        }
-                                    }
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_peer_disconnected(node_id);
-                                    }
-                                }
-                                IpcMessage::PairingResult {
-                                    success,
-                                    node_id,
-                                    label,
-                                    error,
-                                } => {
-                                    if success {
-                                        let mut list = DISCOVERED.lock().unwrap();
-                                        list.retain(|d| d.node_id != node_id);
-                                    }
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_pairing_result(success, node_id, label, error);
-                                    }
-                                }
-                                IpcMessage::RelayStatus { connected, error } => {
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_relay_status_changed(connected, error);
-                                    }
-                                }
-                                IpcMessage::AlreadyPaired { node_id, label } => {
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_already_paired(node_id, label);
-                                    }
-                                }
-                                IpcMessage::StalePairing { node_id, label } => {
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_stale_pairing(node_id, label);
-                                    }
-                                }
-                                IpcMessage::FileProgress(_event) => {
-                                    // These are already handled by the SEPARATE progress forwarder thread spawned above
-                                    // But we could also handle them here if we didn't have that.
-                                }
-                                IpcMessage::DismissNotification { key }
-                                | IpcMessage::NotificationDismissed { key } => {
-                                    if let Some(listener) =
-                                        NOTIFICATION_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_remote_dismiss_request(key);
-                                    }
-                                }
-                                IpcMessage::RevokeDevice { uuid } => {
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        let _ = store.remove_paired_device(&uuid);
-                                    }
-                                    if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
-                                        tm.cancel_all_transfers_for_peer(&uuid);
-                                    }
-                                    if let Some(lm) = LIBP2P_MANAGER.lock().unwrap().as_ref() {
-                                        if let Ok(peer_id) = uuid.parse::<libp2p::PeerId>() {
-                                            lm.disconnect_peer(peer_id);
-                                        }
-                                    }
-                                    if let Some(listener) =
-                                        FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                                    {
-                                        listener.on_peer_disconnected(uuid);
-                                    }
-                                }
-                                IpcMessage::ApplyNoteSync {
-                                    doc_id,
-                                    sync_message,
-                                    source,
-                                } => {
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        let now = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                            as u64;
-
-                                        let mut note_doc = match store.get_note(&doc_id) {
-                                            Ok(Some((_, data))) => {
-                                                cdus_agent::notes::AutomergeNote::load(&data)
-                                                    .unwrap_or_else(|_| {
-                                                        cdus_agent::notes::AutomergeNote::new(
-                                                            &doc_id, "", "", now, now,
-                                                        )
-                                                        .unwrap()
-                                                    })
-                                            }
-                                            _ => cdus_agent::notes::AutomergeNote::new(
-                                                &doc_id, "", "", now, now,
-                                            )
-                                            .unwrap(),
-                                        };
-
-                                        let mut sync_state = automerge::sync::State::new();
-                                        if let Ok(()) = note_doc
-                                            .receive_sync_message(&mut sync_state, &sync_message)
-                                        {
-                                            let data = note_doc.save();
-                                            if let Ok(record) = note_doc.to_record() {
-                                                let _ = store.save_note(
-                                                    &record.doc_id,
-                                                    &record.title,
-                                                    &record.content,
-                                                    &data,
-                                                    record.created_at,
-                                                    record.updated_at,
-                                                );
-                                                let ffi_note = FfiNote {
-                                                    doc_id: record.doc_id.clone(),
-                                                    title: record.title,
-                                                    content: record.content,
-                                                    created_at: record.created_at,
-                                                    updated_at: record.updated_at,
-                                                };
-                                                if let Some(listener) =
-                                                    NOTE_LISTENER.lock().unwrap().as_ref()
-                                                {
-                                                    listener.on_note_updated(ffi_note);
-                                                }
-
-                                                if let Some(reply_msg) =
-                                                    note_doc.generate_sync_message(&mut sync_state)
-                                                {
-                                                    if let Some(pm) =
-                                                        PAIRING_MANAGER.lock().unwrap().as_ref()
-                                                    {
-                                                        pm.sync_manager.send_to_peer(
-                                                            &source,
-                                                            SyncMessage::NoteSync {
-                                                                doc_id,
-                                                                sync_message: reply_msg,
-                                                            },
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                IpcMessage::ApplyNoteDelete { doc_id, .. } => {
-                                    if let Some(store) = STORE.lock().unwrap().as_ref() {
-                                        let _ = store.delete_note(&doc_id);
-                                        if let Some(listener) =
-                                            NOTE_LISTENER.lock().unwrap().as_ref()
-                                        {
-                                            listener.on_note_deleted(doc_id);
-                                        }
-                                    }
-                                }
-                                IpcMessage::NoteUpdated(record) => {
-                                    if let Some(listener) = NOTE_LISTENER.lock().unwrap().as_ref() {
-                                        listener.on_note_updated(FfiNote {
-                                            doc_id: record.doc_id,
-                                            title: record.title,
-                                            content: record.content,
-                                            created_at: record.created_at,
-                                            updated_at: record.updated_at,
-                                        });
-                                    }
-                                }
-                                IpcMessage::NoteDeleted { doc_id } => {
-                                    if let Some(listener) = NOTE_LISTENER.lock().unwrap().as_ref() {
-                                        listener.on_note_deleted(doc_id);
-                                    }
-                                }
-                                _ => {
-                                    info!("FFI Core: Received IPC message: {:?}", msg);
-                                }
-                            }
-                        }
-                    });
-
-                    format!("{}:{}", node_id, label)
-                }
-                Err(e) => format!("error:Failed to get identity: {}", e),
-            }
+    let mut node_id = LOCAL_NODE_ID.lock();
+    if node_id.is_empty() {
+        match start_core(Path::new(&data_dir), &device_name) {
+            Ok(id) => *node_id = id,
+            Err(e) => return format!("error:{}", e),
         }
-        Err(e) => format!("error:Failed to init store: {}", e),
+    }
+    format!("{}:{}", node_id, self::device_name())
+}
+
+fn device_name() -> String {
+    let store = STORE.lock().unwrap().clone();
+    store
+        .and_then(|s| s.get_state("device_name").ok().flatten())
+        .unwrap_or_else(|| "Android Device".to_string())
+}
+
+fn start_core(path: &Path, device_name: &str) -> Result<String, String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("Failed to create directory: {}", e))?;
+    let store =
+        cdus_agent::store::Store::init(path).map_err(|e| format!("Failed to init store: {}", e))?;
+    let store = Arc::new(store);
+    if !device_name.is_empty() {
+        let _ = store.set_state("device_name", device_name);
+    }
+    if let Err(e) = cdus_agent::file_transfer::cleanup_stale_transfers(&store) {
+        error!("FFI: Failed to clean up stale transfers: {}", e);
+    }
+    let (node_id, private_key) = store
+        .get_or_create_identity(path)
+        .map_err(|e| format!("Failed to get identity: {}", e))?;
+
+    let (tx, rx) = flume::unbounded();
+    let (progress_tx, progress) = flume::unbounded();
+    let transfer_manager = Arc::new(FileTransferManager::new(Arc::clone(&store), progress_tx));
+    let (relay, relay_rx) =
+        cdus_agent::relay::RelayManager::new(node_id.clone(), RELAY_URL.to_string(), tx.clone());
+    let relay = Arc::new(relay.with_identity(&private_key, Arc::clone(&store)));
+    let turn = cdus_agent::turn_manager::TurnManager::new()
+        .map_err(|e| format!("Failed to init TURN: {}", e))?;
+    let libp2p_manager = cdus_agent::libp2p_manager::Libp2pManager::new_with_download_dir(
+        private_key.clone(),
+        tx.clone(),
+        Arc::clone(&store),
+        Arc::clone(&transfer_manager),
+        Some(path.to_path_buf()),
+    )
+    .map_err(|e| format!("Failed to init libp2p: {}", e))?;
+    let libp2p_manager = Arc::new(libp2p_manager);
+    let sync_manager = Arc::new(cdus_agent::pairing::SyncManager::new());
+    let pm = Arc::new(cdus_agent::pairing::PairingManager::new(
+        Arc::clone(&store),
+        tx.clone(),
+        node_id.clone(),
+        private_key,
+        PORT,
+        Arc::clone(&*ACTIVE_PAIRING),
+        Arc::clone(&sync_manager),
+        Arc::clone(&relay),
+        Arc::new(turn),
+        Arc::clone(&libp2p_manager),
+    ));
+
+    // Lets paired devices be found again after a restart.
+    for record in store.get_paired_devices().unwrap_or_default() {
+        if let (Some(ips), Some(port)) = (record.last_known_ips, record.last_known_port) {
+            let seen = Instant::now() - Duration::from_secs(3600);
+            let known = (record.label, "Unknown".to_string(), ips, port, seen);
+            PEER_MAP.lock().insert(record.node_id, known);
+        }
+    }
+    let last_sync = store.get_state("last_sync_timestamp").ok().flatten();
+    let last_sync = AtomicU64::new(last_sync.and_then(|ts| ts.parse().ok()).unwrap_or(0));
+
+    *STORE.lock().unwrap() = Some(Arc::clone(&store));
+    *AGENT_TX.lock().unwrap() = Some(tx.clone());
+    *TRANSFER_MANAGER.lock().unwrap() = Some(transfer_manager);
+    *RELAY_MANAGER.lock().unwrap() = Some(Arc::clone(&relay));
+    *LIBP2P_MANAGER.lock().unwrap() = Some(Arc::clone(&libp2p_manager));
+    *PAIRING_MANAGER.lock().unwrap() = Some(Arc::clone(&pm));
+
+    let (event_tx, events) = flume::unbounded();
+    cdus_agent::EVENT_BUS.lock().push(event_tx);
+    std::thread::spawn(move || forward_events(events));
+    std::thread::spawn(move || forward_progress(progress));
+
+    std::thread::spawn(move || {
+        info!("FFI: Auto-connecting to relay...");
+        if let Err(e) = relay.register() {
+            error!("FFI: Failed to register with relay: {}", e);
+        }
+        relay.start_signaling_loop(relay_rx);
+    });
+    libp2p_manager.start(Arc::clone(&sync_manager));
+    let listener = Arc::clone(&pm);
+    std::thread::spawn(move || listener.start_listener());
+    let reconnect = Arc::clone(&pm);
+    std::thread::spawn(move || reconnect.start_auto_reconnect_loop());
+
+    MDNS.register_device(&node_id, &self::device_name(), PORT);
+    MDNS.start_discovery(tx.clone());
+
+    std::thread::spawn(move || {
+        cdus_agent::daemon_loop(
+            tx,
+            rx,
+            None,
+            store,
+            Arc::default(),
+            Arc::clone(&*DISCOVERED),
+            Arc::clone(&*ACTIVE_PAIRING),
+            sync_manager,
+            pm,
+            Arc::new(last_sync),
+            Arc::clone(&*PEER_MAP),
+            Some(libp2p_manager.get_request_tx()),
+            libp2p_manager,
+        )
+    });
+    Ok(node_id)
+}
+
+/// Hands a request to the daemon loop.
+fn send(msg: IpcMessage) {
+    if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
+        let _ = tx.send(msg);
+    }
+}
+
+/// Tells Kotlin what the daemon loop has done.
+fn forward_events(events: flume::Receiver<IpcMessage>) {
+    let mut locked_out = false;
+    for event in events {
+        match event {
+            IpcMessage::SetClipboard {
+                content, source, ..
+            } => notify(&CLIPBOARD_LISTENER, |l| {
+                l.on_clipboard_update(content, source)
+            }),
+            IpcMessage::NoteUpdated(note) => {
+                notify(&NOTE_LISTENER, |l| l.on_note_updated(note.into()))
+            }
+            IpcMessage::NoteDeleted { doc_id } => {
+                notify(&NOTE_LISTENER, |l| l.on_note_deleted(doc_id))
+            }
+            IpcMessage::NotificationDismissed { key } => {
+                notify(&NOTIFICATION_LISTENER, |l| l.on_remote_dismiss_request(key))
+            }
+            IpcMessage::PeerConnected { node_id } => {
+                notify(&FILE_TRANSFER_LISTENER, |l| l.on_peer_connected(node_id))
+            }
+            IpcMessage::PeerDisconnected { node_id } => {
+                notify(&FILE_TRANSFER_LISTENER, |l| l.on_peer_disconnected(node_id))
+            }
+            IpcMessage::PairingResult {
+                success,
+                node_id,
+                label,
+                error,
+            } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_pairing_result(success, node_id, label, error)
+            }),
+            IpcMessage::AlreadyPaired { node_id, label } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_already_paired(node_id, label)
+            }),
+            IpcMessage::StalePairing { node_id, label } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_stale_pairing(node_id, label)
+            }),
+            IpcMessage::RelayStatus { connected, error } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_relay_status_changed(connected, error)
+            }),
+            IpcMessage::SettingChanged { key, value, .. } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_setting_changed(key, value)
+            }),
+            // Repeated each time the relay refuses this device.
+            IpcMessage::LocalDeviceRevoked { .. } if !locked_out => {
+                locked_out = true;
+                notify(&FILE_TRANSFER_LISTENER, |l| l.on_local_device_revoked())
+            }
+            // The screens poll the discovered and the paired devices.
+            _ => {}
+        }
+    }
+}
+
+fn transfer_stopped(transfer_id: String, error: String, paused: bool) {
+    notify(&FILE_TRANSFER_LISTENER, |l| {
+        l.on_transfer_error(transfer_id.clone(), error, paused)
+    });
+    notify(&FILE_TRANSFER_LISTENER, |l| {
+        l.on_transfer_state_changed(transfer_id, "failed".to_string())
+    });
+}
+
+fn forward_progress(events: flume::Receiver<ProgressEvent>) {
+    for event in events {
+        match event {
+            ProgressEvent::Started {
+                transfer_id,
+                file_name,
+                total_bytes,
+                is_outgoing,
+            } => {
+                let id = transfer_id.clone();
+                notify(&FILE_TRANSFER_LISTENER, |l| {
+                    if is_outgoing {
+                        l.on_outgoing_transfer_started(id, file_name, total_bytes)
+                    } else {
+                        l.on_incoming_transfer_started(id, file_name, total_bytes)
+                    }
+                });
+                notify(&FILE_TRANSFER_LISTENER, |l| {
+                    l.on_transfer_state_changed(transfer_id, "started".to_string())
+                });
+            }
+            ProgressEvent::Progress {
+                transfer_id,
+                bytes_confirmed,
+                total_bytes,
+            } => {
+                let progress = if total_bytes > 0 {
+                    (bytes_confirmed as f32 / total_bytes as f32) * 100.0
+                } else {
+                    0.0
+                };
+                notify(&FILE_TRANSFER_LISTENER, |l| {
+                    l.on_transfer_progress(transfer_id, progress)
+                });
+            }
+            ProgressEvent::Complete {
+                transfer_id,
+                dest_path,
+            } => {
+                let id = transfer_id.clone();
+                notify(&FILE_TRANSFER_LISTENER, |l| {
+                    l.on_transfer_complete(id, dest_path.to_string_lossy().to_string())
+                });
+                notify(&FILE_TRANSFER_LISTENER, |l| {
+                    l.on_transfer_state_changed(transfer_id, "completed".to_string())
+                });
+            }
+            ProgressEvent::Failed {
+                transfer_id,
+                reason,
+            } => {
+                let store = STORE.lock().unwrap().clone();
+                let record = store.and_then(|s| s.get_transfer(&transfer_id).ok().flatten());
+                let paused = record.is_some_and(|r| r.status == "paused");
+                transfer_stopped(transfer_id, reason, paused);
+            }
+            ProgressEvent::IncomingRequest {
+                transfer_id,
+                node_id,
+                file_name,
+                total_bytes,
+                sender_label,
+            } => notify(&FILE_TRANSFER_LISTENER, |l| {
+                l.on_incoming_request(node_id, transfer_id, file_name, total_bytes, sender_label)
+            }),
+        }
     }
 }
 
 #[uniffi::export]
 pub fn start_benchmark(node_id: String) {
-    if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
-        let _ = tx.send(IpcMessage::StartBenchmark { node_id });
-    }
+    send(IpcMessage::StartBenchmark { node_id });
 }
 
 #[uniffi::export]
@@ -787,6 +523,8 @@ pub fn cancel_file_transfer(transfer_id: String) {
     if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
         tm.cancel_transfer(&transfer_id);
     }
+    // The core does not report what the user did.
+    transfer_stopped(transfer_id, "Cancelled".to_string(), true);
 }
 
 #[uniffi::export]
@@ -798,89 +536,12 @@ pub fn simulate_crash(transfer_id: String) {
 
 #[uniffi::export]
 pub fn resume_file_transfer(transfer_id: String) {
-    if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
-        let _ = tx.send(IpcMessage::ResumeFileTransfer { transfer_id });
-    }
+    send(IpcMessage::ResumeFileTransfer { transfer_id });
 }
 
 #[uniffi::export]
 pub fn send_file(node_id: String, path: String) {
-    let is_connected = if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-        pm.sync_manager.is_connected(&node_id)
-    } else {
-        false
-    };
-    if !is_connected {
-        error!("Cannot send file: Peer {} is disconnected", node_id);
-        if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
-            let _ = tm.progress_tx.send(ProgressEvent::Failed {
-                transfer_id: "".to_string(),
-                reason: "Peer is disconnected".to_string(),
-            });
-        }
-        return;
-    }
-
-    let path_buf = std::path::PathBuf::from(path);
-    let store_opt = STORE.lock().unwrap();
-    let lm_opt = LIBP2P_MANAGER.lock().unwrap();
-    let tm_opt = TRANSFER_MANAGER.lock().unwrap();
-
-    if let (Some(store), Some(lm), Some(tm)) =
-        (store_opt.as_ref(), lm_opt.as_ref(), tm_opt.as_ref())
-    {
-        let store_clone = Arc::clone(store);
-        let lm_clone = Arc::clone(lm);
-        let tm_clone = Arc::clone(tm);
-
-        std::thread::spawn(move || {
-            let file_name = path_buf.file_name().unwrap().to_string_lossy().to_string();
-            let total_bytes = path_buf.metadata().unwrap().len();
-            let file_hash = cdus_agent::file_transfer::hash_file(&path_buf).unwrap();
-            let transfer_id = uuid::Uuid::new_v4().to_string();
-
-            store_clone
-                .create_transfer(
-                    &transfer_id,
-                    "outgoing",
-                    &node_id,
-                    &path_buf.to_string_lossy(),
-                    &file_name,
-                    total_bytes,
-                    262144,
-                    &file_hash,
-                )
-                .unwrap();
-
-            if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                match lm_clone.open_file_stream(peer_id) {
-                    Ok(wrapped_stream) => {
-                        let _ = cdus_agent::file_transfer::handle_outgoing_transfer(
-                            Box::new(wrapped_stream),
-                            store_clone,
-                            transfer_id,
-                            tm_clone,
-                        );
-                    }
-                    Err(e) => {
-                        error!("Failed to open file stream to {}: {}", peer_id, e);
-                        let _ = tm_clone.progress_tx.send(ProgressEvent::Failed {
-                            transfer_id,
-                            reason: format!("Connection failed: {}", e),
-                        });
-                        if e.to_string().contains("Dial error")
-                            || e.to_string().contains("no addresses")
-                        {
-                            if let Some(listener) = FILE_TRANSFER_LISTENER.lock().unwrap().as_ref()
-                            {
-                                listener.on_peer_disconnected(node_id);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
+    send(IpcMessage::SendFile { node_id, path });
 }
 
 #[uniffi::export]
@@ -921,24 +582,11 @@ pub fn get_clipboard_history(limit: u32) -> Vec<ClipboardHistoryItem> {
 
 #[uniffi::export]
 pub fn set_clipboard_item_local_only(id: i64, local_only: bool) {
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let _ = store.set_local_only(id, local_only);
-        if !local_only {
-            if let Ok(Some(event)) = store.get_event_by_id(id) {
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let _ = store.set_state("last_sync_timestamp", &timestamp.to_string());
-                let _ = store.set_state("last_clipboard_content", &event.content);
-                if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-                    pm.sync_manager.broadcast(SyncMessage::ClipboardUpdate {
-                        content: event.content,
-                        timestamp,
-                    });
-                }
-            }
-        }
+    if let (Some(store), Some(pm)) = (
+        STORE.lock().unwrap().as_ref(),
+        PAIRING_MANAGER.lock().unwrap().as_ref(),
+    ) {
+        let _ = cdus_agent::set_local_only(store, &pm.sync_manager, id, local_only);
     }
 }
 
@@ -966,10 +614,6 @@ pub fn disconnect_device(node_id: String) {
         {
             pm.sync_manager.remove_peer(&node_id);
         }
-        // Also broadcast peer disconnected event locally
-        cdus_agent::broadcast_event(IpcMessage::PeerDisconnected {
-            node_id: node_id.clone(),
-        });
     }
     if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
         tm.cancel_all_transfers_for_peer(&node_id);
@@ -983,44 +627,22 @@ pub fn disconnect_device(node_id: String) {
 
 #[uniffi::export]
 pub fn broadcast_clipboard(content: String) {
-    if content.trim().is_empty() {
-        return;
-    }
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    // Save to local store first (unconditionally so it shows in local history)
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let _ = store.append_event(content.as_bytes(), "Local");
-        let _ = store.set_state("last_sync_timestamp", &timestamp.to_string());
-        let _ = store.set_state("last_clipboard_content", &content);
-    }
-
-    // Broadcast if actively paired
-    if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-        pm.sync_manager
-            .broadcast(SyncMessage::ClipboardUpdate { content, timestamp });
-    }
+    send(IpcMessage::ClipboardChanged {
+        content,
+        timestamp: cdus_agent::now_ms(),
+    });
 }
 
+/// Peers never get this, so it does not count as the last synced clipboard either.
 #[uniffi::export]
 pub fn save_clipboard_local(content: String) {
     if content.trim().is_empty() {
         return;
     }
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
     if let Some(store) = STORE.lock().unwrap().as_ref() {
         if let Ok(hash) = store.append_event(content.as_bytes(), "Local") {
             let _ = store.mark_event_local_only_by_hash(&hash, true);
         }
-        let _ = store.set_state("last_sync_timestamp", &timestamp.to_string());
-        let _ = store.set_state("last_clipboard_content", &content);
     }
 }
 
@@ -1146,38 +768,7 @@ pub fn unpair_device(node_id: String) {
 
 #[uniffi::export]
 pub fn revoke_device(node_id: String) {
-    let now_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    if let Some(rm) = RELAY_MANAGER.lock().unwrap().as_ref() {
-        let _ = rm.revoke_device(node_id.clone());
-    }
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let _ = store.record_revoked_device(&node_id, now_ts);
-        let _ = store.remove_paired_device(&node_id);
-    }
-    if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-        pm.sync_manager.broadcast(SyncMessage::DeviceRevocation {
-            device_id: node_id.clone(),
-            revoked_by: pm.node_id().to_string(),
-            timestamp: now_ts,
-        });
-        pm.sync_manager.remove_peer(&node_id);
-    }
-    if let Some(tm) = TRANSFER_MANAGER.lock().unwrap().as_ref() {
-        tm.cancel_all_transfers_for_peer(&node_id);
-    }
-    if let Some(lm) = LIBP2P_MANAGER.lock().unwrap().as_ref() {
-        if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-            lm.disconnect_peer(peer_id);
-        }
-    }
-    if let Some(listener) = FILE_TRANSFER_LISTENER.lock().unwrap().as_ref() {
-        listener.on_peer_disconnected(node_id.clone());
-    }
-    cdus_agent::broadcast_event(IpcMessage::DeviceRevoked { uuid: node_id });
+    send(IpcMessage::RevokeDevice { uuid: node_id });
 }
 
 #[uniffi::export]
@@ -1205,37 +796,38 @@ pub fn is_local_device_revoked() -> bool {
 pub fn get_pairing_status() -> Option<PairingStatus> {
     let ap = ACTIVE_PAIRING.lock();
     ap.as_ref().map(|s| PairingStatus {
-        active: true,
+        active: !s.is_over(),
         pin: s.pin.clone(),
         remote_label: s.remote_label.clone(),
         is_initiator: s.is_initiator,
         silent: s.silent,
+        node_id: s.remote_id.clone(),
     })
 }
-
-static RECV_THREAD_STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
 #[uniffi::export]
 pub fn initiate_pairing(node_id: String) {
     if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
         let device = {
-            let discovered = DISCOVERED.lock().unwrap();
-            let peer_map = PEER_MAP.lock().unwrap();
-            discovered
-                .iter()
-                .find(|d| d.node_id == node_id)
-                .cloned()
-                .or_else(|| peer_map.get(&node_id).map(|(d, _)| d.clone()))
+            let discovered = DISCOVERED.lock();
+            let found = discovered.iter().find(|d| d.0 == node_id);
+            found
+                .map(|(_, _, _, ips, port)| (ips.clone(), *port))
+                .or_else(|| {
+                    let peer_map = PEER_MAP.lock();
+                    let known = peer_map.get(&node_id);
+                    known.map(|(_, _, ips, port, _)| (ips.clone(), *port))
+                })
         };
 
         let pm_clone = Arc::clone(pm);
         let node_id_clone = node_id.clone();
         std::thread::spawn(move || {
             let mut success = false;
-            if let Some(device) = device {
-                for ip in device.ips {
+            if let Some((ips, port)) = device {
+                for ip in ips {
                     if let Ok(ip_addr) = ip.parse() {
-                        let addr = std::net::SocketAddr::new(ip_addr, device.port);
+                        let addr = std::net::SocketAddr::new(ip_addr, port);
                         if pm_clone.initiate_pairing(addr, Some(node_id_clone.clone())) {
                             success = true;
                             break;
@@ -1256,11 +848,9 @@ pub fn initiate_pairing(node_id: String) {
 }
 
 #[uniffi::export]
-pub fn confirm_pairing(accepted: bool) {
-    let ap = ACTIVE_PAIRING.lock();
-    if let Some(state) = ap.as_ref() {
-        let mut confirmed = state.confirmed.lock();
-        *confirmed = Some(accepted);
+pub fn confirm_pairing(node_id: String, accepted: bool) {
+    if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
+        pm.answer_pairing(&node_id, accepted);
     }
 }
 
@@ -1288,9 +878,7 @@ pub fn pair_with_qr(payload: String) {
         match pm.parse_qr_payload(&payload) {
             Ok((node_id, secret, label, port, ips, key)) => {
                 if pm.is_device_paired(&node_id) {
-                    if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
-                        let _ = tx.send(IpcMessage::AlreadyPaired { node_id, label });
-                    }
+                    send(IpcMessage::AlreadyPaired { node_id, label });
                     return;
                 }
 
@@ -1298,22 +886,10 @@ pub fn pair_with_qr(payload: String) {
                 pm.set_target_oob_secret(node_id.clone(), secret, key);
 
                 // Pre-populate PEER_MAP with data from QR to bypass mDNS discovery delay
-                {
-                    let mut peer_map = PEER_MAP.lock().unwrap();
-                    peer_map.insert(
-                        node_id.clone(),
-                        (
-                            DiscoveredDevice {
-                                node_id: node_id.clone(),
-                                label: label.clone(),
-                                os: "Unknown".to_string(),
-                                ips,
-                                port,
-                            },
-                            std::time::Instant::now(),
-                        ),
-                    );
-                }
+                PEER_MAP.lock().insert(
+                    node_id.clone(),
+                    (label, "Unknown".to_string(), ips, port, Instant::now()),
+                );
 
                 should_initiate = true;
                 target_node_id = node_id;
@@ -1337,37 +913,21 @@ pub fn register_device(node_id: String, label: String, port: u16) {
 
 #[uniffi::export]
 pub fn connect_relay() {
-    if let Some(tx) = AGENT_TX.lock().unwrap().as_ref() {
-        let _ = tx.send(IpcMessage::ConnectRelay);
+    if let Some(relay) = RELAY_MANAGER.lock().unwrap().clone() {
+        std::thread::spawn(move || {
+            if let Err(e) = relay.register() {
+                error!("FFI: Failed to register with relay: {}", e);
+            }
+        });
     }
 }
 
 #[uniffi::export]
 pub fn start_discovery() {
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let node_id = LOCAL_NODE_ID.lock().unwrap().clone();
-        let label = store
-            .get_state("device_name")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "Android Device".to_string());
-        MDNS.register_device(&node_id, &label, 5200);
+    if let Some(tx) = AGENT_TX.lock().unwrap().clone() {
+        MDNS.register_device(&LOCAL_NODE_ID.lock(), &device_name(), PORT);
+        MDNS.start_discovery(tx);
     }
-
-    let (tx, rx) = flume::unbounded();
-    let discovered_clone = Arc::clone(&DISCOVERED);
-    let local_id = LOCAL_NODE_ID.lock().unwrap().clone();
-
-    {
-        let mut started = RECV_THREAD_STARTED.lock().unwrap();
-        if !*started {
-            spawn_mdns_receiver(rx, discovered_clone, local_id);
-            *started = true;
-        } else {
-            spawn_mdns_receiver(rx, discovered_clone, local_id);
-        }
-    }
-
-    MDNS.start_discovery(tx);
 }
 
 #[uniffi::export]
@@ -1375,67 +935,24 @@ pub fn stop_discovery() {
     MDNS.stop_discovery();
 }
 
-fn spawn_mdns_receiver(
-    rx: flume::Receiver<IpcMessage>,
-    discovered: Arc<Mutex<Vec<DiscoveredDevice>>>,
-    local_id: String,
-) {
-    std::thread::spawn(move || {
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                IpcMessage::DeviceDiscovered {
-                    node_id,
-                    label,
-                    os,
-                    ips,
-                    port,
-                } => {
-                    if !local_id.is_empty() && node_id == local_id {
-                        continue;
-                    }
-
-                    let device = DiscoveredDevice {
-                        node_id: node_id.clone(),
-                        label: label.clone(),
-                        os: os.clone(),
-                        ips: ips.clone(),
-                        port,
-                    };
-
-                    {
-                        let mut map = PEER_MAP.lock().unwrap();
-                        map.insert(node_id.clone(), (device.clone(), std::time::Instant::now()));
-                    }
-
-                    let mut list = discovered.lock().unwrap();
-                    if !list.iter().any(|d| d.node_id == node_id) {
-                        list.push(device);
-                    }
-
-                    // Auto-connect removed as per user request
-                }
-                IpcMessage::DeviceLost { node_id } => {
-                    {
-                        let mut map = PEER_MAP.lock().unwrap();
-                        map.remove(&node_id);
-                    }
-                    let mut list = discovered.lock().unwrap();
-                    list.retain(|d| !d.node_id.starts_with(&node_id));
-                }
-                _ => {}
-            }
-        }
-    });
-}
-
 #[uniffi::export]
 pub fn get_discovered_devices() -> Vec<DiscoveredDevice> {
-    DISCOVERED.lock().unwrap().clone()
+    let discovered = DISCOVERED.lock().clone();
+    discovered
+        .into_iter()
+        .map(|(node_id, label, os, ips, port)| DiscoveredDevice {
+            node_id,
+            label,
+            os,
+            ips,
+            port,
+        })
+        .collect()
 }
 
 #[uniffi::export]
 pub fn clear_discovered_devices() {
-    DISCOVERED.lock().unwrap().clear();
+    DISCOVERED.lock().clear();
 }
 
 #[uniffi::export]
@@ -1545,18 +1062,9 @@ pub fn submit_feedback(text: String, attach_logs: bool) {
     };
 
     let logs_str = if attach_logs {
-        if let Some(store) = STORE.lock().unwrap().as_ref() {
-            match store.get_audit_logs(100) {
-                Ok(logs) => logs
-                    .into_iter()
-                    .map(|l| format!("[{}] {}: {}", l.timestamp, l.event_type, l.content))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                Err(_) => "".to_string(),
-            }
-        } else {
-            "".to_string()
-        }
+        let store = STORE.lock().unwrap();
+        let logs = store.as_ref().and_then(|s| s.feedback_logs().ok());
+        logs.unwrap_or_default()
     } else {
         "".to_string()
     };
@@ -1611,22 +1119,7 @@ pub fn get_telemetry_opt_in() -> bool {
 
 #[uniffi::export]
 pub fn update_setting(key: String, value: String) {
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let _ = store.set_setting(&key, &value, timestamp);
-        if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-            pm.sync_manager.broadcast(SyncMessage::SettingsUpdate {
-                settings: vec![cdus_common::SettingRecord {
-                    key,
-                    value,
-                    timestamp,
-                }],
-            });
-        }
-    }
+    send(IpcMessage::UpdateSetting { key, value });
 }
 
 #[uniffi::export]
@@ -1663,13 +1156,7 @@ pub fn get_notes() -> Vec<FfiNote> {
             .get_all_notes()
             .unwrap_or_default()
             .into_iter()
-            .map(|n| FfiNote {
-                doc_id: n.doc_id,
-                title: n.title,
-                content: n.content,
-                created_at: n.created_at,
-                updated_at: n.updated_at,
-            })
+            .map(FfiNote::from)
             .collect()
     } else {
         Vec::new()
@@ -1682,105 +1169,269 @@ pub fn get_note(doc_id: String) -> Option<FfiNote> {
         store
             .get_note(&doc_id)
             .unwrap_or(None)
-            .map(|(n, _)| FfiNote {
-                doc_id: n.doc_id,
-                title: n.title,
-                content: n.content,
-                created_at: n.created_at,
-                updated_at: n.updated_at,
-            })
+            .map(|(note, _)| note.into())
     } else {
         None
     }
 }
 
 #[uniffi::export]
-pub fn save_note(doc_id: String, title: String, content: String) -> FfiNote {
-    let doc_id = if doc_id.is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        doc_id
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let mut note_doc = match store.get_note(&doc_id) {
-            Ok(Some((rec, data))) => {
-                let mut doc = cdus_agent::notes::AutomergeNote::load(&data).unwrap_or_else(|_| {
-                    cdus_agent::notes::AutomergeNote::new(
-                        &doc_id,
-                        &title,
-                        &content,
-                        rec.created_at,
-                        now,
-                    )
-                    .unwrap()
-                });
-                let _ = doc.update(&title, &content, now);
-                doc
-            }
-            _ => {
-                cdus_agent::notes::AutomergeNote::new(&doc_id, &title, &content, now, now).unwrap()
-            }
-        };
-
-        let data = note_doc.save();
-        let record = note_doc.to_record().unwrap_or(cdus_common::NoteRecord {
-            doc_id: doc_id.clone(),
-            title: title.clone(),
-            content: content.clone(),
-            created_at: now,
-            updated_at: now,
-        });
-
-        let _ = store.save_note(
-            &record.doc_id,
-            &record.title,
-            &record.content,
-            &data,
-            record.created_at,
-            record.updated_at,
-        );
-
-        if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-            let mut sync_state = automerge::sync::State::new();
-            if let Some(sync_message) = note_doc.generate_sync_message(&mut sync_state) {
-                pm.sync_manager.broadcast(SyncMessage::NoteSync {
-                    doc_id: record.doc_id.clone(),
-                    sync_message,
-                });
-            }
-        }
-
-        FfiNote {
-            doc_id: record.doc_id,
-            title: record.title,
-            content: record.content,
-            created_at: record.created_at,
-            updated_at: record.updated_at,
-        }
-    } else {
-        FfiNote {
-            doc_id,
-            title,
-            content,
-            created_at: now,
-            updated_at: now,
-        }
-    }
+pub fn save_note(doc_id: String, title: String, content: String) {
+    send(IpcMessage::SaveNote {
+        doc_id,
+        title,
+        content,
+    });
 }
 
 #[uniffi::export]
 pub fn delete_note(doc_id: String) {
-    if let Some(store) = STORE.lock().unwrap().as_ref() {
-        let _ = store.delete_note(&doc_id);
-        if let Some(pm) = PAIRING_MANAGER.lock().unwrap().as_ref() {
-            pm.sync_manager.broadcast(SyncMessage::NoteDelete {
-                doc_id: doc_id.clone(),
+    send(IpcMessage::DeleteNote { doc_id });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes down what Kotlin is told.
+    #[derive(Clone)]
+    struct Kotlin(flume::Sender<String>);
+
+    impl Kotlin {
+        fn told(&self, what: String) {
+            let _ = self.0.send(what);
+        }
+    }
+
+    impl ClipboardListener for Kotlin {
+        fn on_clipboard_update(&self, content: String, source: String) {
+            // It may call back, and a panic is an exception in Kotlin.
+            set_clipboard_listener(Box::new(self.clone()));
+            assert_ne!(content, "fail");
+            self.told(format!("clipboard {content} from {source}"));
+        }
+    }
+
+    impl NoteListener for Kotlin {
+        fn on_note_updated(&self, note: FfiNote) {
+            self.told(format!("note {}", note.title));
+        }
+        fn on_note_deleted(&self, doc_id: String) {
+            self.told(format!("deleted {doc_id}"));
+        }
+    }
+
+    impl NotificationListener for Kotlin {
+        fn on_remote_dismiss_request(&self, key: String) {
+            self.told(format!("dismiss {key}"));
+        }
+    }
+
+    impl FileTransferListener for Kotlin {
+        fn on_incoming_request(&self, _: String, id: String, _: String, _: u64, _: String) {
+            self.told(format!("request {id}"));
+        }
+        fn on_incoming_transfer_started(&self, id: String, _: String, _: u64) {
+            self.told(format!("incoming {id}"));
+        }
+        fn on_outgoing_transfer_started(&self, id: String, _: String, _: u64) {
+            self.told(format!("outgoing {id}"));
+        }
+        fn on_transfer_progress(&self, id: String, progress: f32) {
+            self.told(format!("progress {id} {progress}"));
+        }
+        fn on_transfer_complete(&self, id: String, _: String) {
+            self.told(format!("complete {id}"));
+        }
+        fn on_transfer_error(&self, id: String, error: String, paused: bool) {
+            self.told(format!("error {id} {error} paused={paused}"));
+        }
+        fn on_peer_accepted(&self, id: String, _: String) {
+            self.told(format!("accepted {id}"));
+        }
+        fn on_peer_rejected(&self, id: String, _: String) {
+            self.told(format!("rejected {id}"));
+        }
+        fn on_peer_disconnected(&self, id: String) {
+            self.told(format!("offline {id}"));
+        }
+        fn on_peer_connected(&self, id: String) {
+            self.told(format!("online {id}"));
+        }
+        fn on_pairing_result(&self, ok: bool, id: String, _: String, _: Option<String>) {
+            self.told(format!("paired {id} {ok}"));
+        }
+        fn on_already_paired(&self, id: String, _: String) {
+            self.told(format!("already paired {id}"));
+        }
+        fn on_stale_pairing(&self, id: String, _: String) {
+            self.told(format!("stale {id}"));
+        }
+        fn on_transfer_state_changed(&self, id: String, state: String) {
+            self.told(format!("state {id} {state}"));
+        }
+        // Comes whenever the relay connection is retried.
+        fn on_relay_status_changed(&self, _: bool, _: Option<String>) {}
+        fn on_setting_changed(&self, key: String, value: String) {
+            self.told(format!("setting {key}={value}"));
+        }
+        fn on_local_device_revoked(&self) {
+            self.told("locked out".to_string());
+        }
+    }
+
+    /// Everything that comes before a quiet second, so that nothing is counted once too few.
+    fn drain(told: &flume::Receiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| told.recv_timeout(Duration::from_secs(1)).ok()).collect()
+    }
+
+    fn from_peer(content: &str, timestamp: u64) {
+        send(IpcMessage::SetClipboard {
+            content: content.into(),
+            timestamp,
+            source: "Laptop".into(),
+        });
+    }
+
+    /// One test, as a process has one core, and the lockout at its end is final.
+    #[test]
+    fn the_core_starts_once_and_reports_everything_once() {
+        // Keeps the core off the user's clipboard and keyring.
+        for var in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"] {
+            std::env::remove_var(var);
+        }
+        let dir = std::env::temp_dir().join(format!("cdus-ffi-{}", std::process::id()));
+        let start = || init_core(dir.to_string_lossy().into(), "Phone".into());
+        let (tx, told) = flume::unbounded();
+        set_clipboard_listener(Box::new(Kotlin(tx.clone())));
+        set_note_listener(Box::new(Kotlin(tx.clone())));
+        set_notification_listener(Box::new(Kotlin(tx.clone())));
+        set_file_transfer_listener(Box::new(Kotlin(tx)));
+        let nothing: [&str; 0] = [];
+
+        // A restart of the service neither starts a second loop nor subscribes again.
+        let identity = start();
+        let loop_tx = AGENT_TX.lock().unwrap().clone().unwrap();
+        assert_eq!(start(), identity);
+        assert!(loop_tx.same_channel(AGENT_TX.lock().unwrap().as_ref().unwrap()));
+        assert_eq!(cdus_agent::EVENT_BUS.lock().len(), 1);
+        let (node_id, label) = identity.split_once(':').unwrap();
+        assert_eq!(label, "Phone");
+        let store = STORE.lock().unwrap().clone().unwrap();
+        store.add_paired_device("friend", "Friend", None).unwrap();
+
+        // Clipboard, with a listener that fails in between.
+        from_peer("hello", 1);
+        from_peer("fail", 2);
+        from_peer("again", 3);
+        assert_eq!(
+            drain(&told),
+            ["clipboard hello from Laptop", "clipboard again from Laptop"]
+        );
+        broadcast_clipboard("mine".into());
+        assert_eq!(drain(&told), nothing);
+        let history = get_clipboard_history(9).into_iter().map(|i| i.content);
+        assert_eq!(
+            history.collect::<Vec<_>>(),
+            ["mine", "again", "fail", "hello"]
+        );
+
+        // Notes, a dismissed notification and a peer.
+        save_note("n".into(), "Title".into(), "Text".into());
+        delete_note("n".into());
+        send(IpcMessage::NotificationDismissed { key: "k".into() });
+        let node = || "friend".to_string();
+        send(IpcMessage::PeerConnected { node_id: node() });
+        send(IpcMessage::PeerDisconnected { node_id: node() });
+        assert_eq!(
+            drain(&told),
+            [
+                "note Title",
+                "deleted n",
+                "dismiss k",
+                "online friend",
+                "offline friend"
+            ]
+        );
+
+        // A peer turns sync off and on.
+        let later = cdus_agent::now_ms() + 1000;
+        let sync = |value: &str, timestamp| {
+            send(IpcMessage::SettingChanged {
+                key: "sync_enabled".into(),
+                value: value.into(),
+                timestamp,
+            })
+        };
+        sync("false", 5);
+        from_peer("off", later);
+        sync("true", 6);
+        assert_eq!(
+            drain(&told),
+            ["setting sync_enabled=false", "setting sync_enabled=true"]
+        );
+
+        // A transfer that failed for good, and one that can be resumed.
+        for id in ["bad", "cut"] {
+            let peer = node();
+            store
+                .create_transfer(id, "outgoing", &peer, "/x", "x", 1, 1, "h")
+                .unwrap();
+        }
+        store.update_transfer_status("bad", "failed").unwrap();
+        store.update_transfer_status("cut", "paused").unwrap();
+        let progress = TRANSFER_MANAGER.lock().unwrap().clone().unwrap();
+        for id in ["bad", "cut"] {
+            let _ = progress.progress_tx.send(ProgressEvent::Failed {
+                transfer_id: id.into(),
+                reason: "gone".into(),
             });
         }
+        assert_eq!(
+            drain(&told),
+            [
+                "error bad gone paused=false",
+                "state bad failed",
+                "error cut gone paused=true",
+                "state cut failed"
+            ]
+        );
+        // "friend" is not a libp2p ID, so this fails as it does for an offline peer.
+        resume_file_transfer("cut".into());
+        let resumed = drain(&told);
+        assert_eq!(resumed.len(), 2, "{resumed:?}");
+        assert!(resumed[0].ends_with("paused=true"), "{resumed:?}");
+
+        // A pairing that was declined is not shown any more.
+        for (confirmed, active) in [(None, true), (Some(false), false)] {
+            *ACTIVE_PAIRING.lock() = Some(cdus_agent::pairing::ActivePairingState {
+                pin: "1234".into(),
+                is_initiator: false,
+                remote_id: node(),
+                remote_label: "Friend".into(),
+                confirmed: Arc::new(parking_lot::Mutex::new(confirmed)),
+                handshake: Arc::default(),
+                silent: false,
+                is_reconnect: false,
+                sas: Vec::new(),
+                sas_hash: Vec::new(),
+                started: Instant::now(),
+            });
+            assert_eq!(get_pairing_status().unwrap().active, active);
+        }
+
+        // This device is revoked. The relay repeats that.
+        for _ in 0..2 {
+            let uuid = node_id.to_string();
+            send(IpcMessage::RevokeDevice { uuid });
+        }
+        from_peer("late", later + 1);
+        broadcast_clipboard("late".into());
+        assert_eq!(drain(&told), ["locked out"]);
+        assert!(is_local_device_revoked());
+        assert!(get_paired_devices().is_empty());
+        assert_eq!(get_clipboard_history(1)[0].content, "mine");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

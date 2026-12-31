@@ -43,7 +43,7 @@ base64 = "0.22"
 tokio = { version = "1.36", features = ["rt", "net", "time", "sync", "macros"] }
 turn = "0.7"
 webrtc-util = "0.8"
-libp2p = { version = "0.56", features = ["tcp", "quic", "mdns", "noise", "yamux", "dcutr", "identify", "ping", "relay", "kad", "tokio", "gossipsub", "macros", "json", "request-response"] }
+libp2p = { version = "0.56", features = ["tcp", "quic", "mdns", "noise", "yamux", "dcutr", "identify", "ping", "relay", "kad", "tokio", "macros", "json", "request-response"] }
 
 libp2p-stream = "0.4.0-alpha"
 socket2 = "0.5.10"

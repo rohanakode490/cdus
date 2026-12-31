@@ -21,6 +21,11 @@ pub fn hex_to_peer_id(hex_pk: &str) -> Result<String> {
 // Web Metadata & URL Preview Extraction
 // -----------------------------------------------------------------------------
 
+/// A page's title and icon link sit near its start.
+const MAX_PAGE_BYTES: u64 = 1 << 20;
+/// Icons are stored and synced inside the clipboard item, so they must stay small.
+const MAX_ICON_BYTES: u64 = 256 << 10;
+
 fn decode_html_entities(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -31,7 +36,8 @@ fn decode_html_entities(s: &str) -> String {
 }
 
 fn extract_title(html: &str) -> Option<String> {
-    let html_lower = html.to_lowercase();
+    // ASCII only: full lowercasing can change the length, and offsets must match `html`.
+    let html_lower = html.to_ascii_lowercase();
     let start_idx = html_lower.find("<title")?;
     let tag_close = html_lower[start_idx..].find('>')? + start_idx + 1;
     let end_idx = html_lower[tag_close..].find("</title>")? + tag_close;
@@ -51,22 +57,21 @@ fn extract_favicon_url(html: &str, page_url: &str) -> String {
     };
 
     let mut favicon_href = None;
-    let html_lower = html.to_lowercase();
+    let html_lower = html.to_ascii_lowercase();
     for (idx, _) in html_lower.match_indices("<link") {
         if let Some(end_idx) = html_lower[idx..].find('>') {
             let tag = &html[idx..idx + end_idx];
-            let tag_lower = tag.to_lowercase();
+            let tag_lower = tag.to_ascii_lowercase();
             if tag_lower.contains("rel=")
                 && (tag_lower.contains("icon") || tag_lower.contains("shortcut"))
             {
                 if let Some(href_start) = tag_lower.find("href=") {
                     let rest = &tag[href_start + 5..];
-                    let quote_char = rest.chars().next().unwrap_or('"');
-                    let href_val = if quote_char == '"' || quote_char == '\'' {
-                        rest[1..].split(quote_char).next().unwrap_or("")
-                    } else {
-                        rest.split_whitespace().next().unwrap_or("")
-                    };
+                    let href_val = match rest.chars().next() {
+                        Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next(),
+                        _ => rest.split_whitespace().next(),
+                    }
+                    .unwrap_or("");
                     if !href_val.is_empty() {
                         favicon_href = Some(href_val.to_string());
                         break;
@@ -92,14 +97,16 @@ fn fetch_favicon_as_base64(url_str: &str) -> Option<String> {
         .call()
         .ok()?;
 
-    let content_type = response
-        .header("content-type")
-        .unwrap_or("image/x-icon")
-        .to_string();
+    let content_type = response.content_type().to_string();
+    if !content_type.starts_with("image/") {
+        return None;
+    }
     let mut bytes = Vec::new();
-    response.into_reader().read_to_end(&mut bytes).ok()?;
+    // One byte over the limit tells an oversized icon from one that just fits.
+    let mut reader = response.into_reader().take(MAX_ICON_BYTES + 1);
+    reader.read_to_end(&mut bytes).ok()?;
 
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ICON_BYTES {
         return None;
     }
 
@@ -115,7 +122,10 @@ pub fn resolve_url_metadata(url_str: &str) -> Option<(String, String)> {
         .ok()?;
 
     let final_url = response.get_url().to_string();
-    let html = response.into_string().ok()?;
+    let mut page = Vec::new();
+    let mut reader = response.into_reader().take(MAX_PAGE_BYTES);
+    reader.read_to_end(&mut page).ok()?;
+    let html = String::from_utf8_lossy(&page);
 
     let title = extract_title(&html).unwrap_or_else(|| {
         url::Url::parse(url_str)
@@ -128,4 +138,77 @@ pub fn resolve_url_metadata(url_str: &str) -> Option<(String, String)> {
     let favicon_base64 = fetch_favicon_as_base64(&favicon_url);
 
     Some((title, favicon_base64.unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use httpmock::prelude::*;
+
+    #[test]
+    fn title_survives_letters_that_change_length_in_lowercase() {
+        let html = "<p>İİİİİİ</p><TITLE lang=tr>İstanbul &amp; é</TITLE>";
+        assert_eq!(extract_title(html).as_deref(), Some("İstanbul & é"));
+        assert_eq!(extract_title("<title> </title>"), None);
+        assert_eq!(extract_title("<title>cut off"), None);
+    }
+
+    #[test]
+    fn favicon_url_is_found_or_defaults() {
+        let icon = |html| extract_favicon_url(html, "https://a.example/dir/page");
+        assert_eq!(
+            icon("İİİİ<LINK REL='icon' title='İ' HREF='i.png'>é"),
+            "https://a.example/dir/i.png"
+        );
+        assert_eq!(
+            icon("<link rel=icon href=/i.png sizes=any>"),
+            "https://a.example/i.png"
+        );
+        let default = "https://a.example/favicon.ico";
+        assert_eq!(icon("<link rel=stylesheet href=a.css>"), default);
+        assert_eq!(icon("<link rel=icon href=>"), default);
+        assert_eq!(icon("<link rel=icon href='>"), default);
+    }
+
+    /// Serves `page` with an icon of the given type and size, and resolves it.
+    fn resolve(page: &str, icon_type: &str, icon_len: usize) -> Option<(String, String)> {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/page");
+            then.status(200).body(page);
+        });
+        server.mock(|when, then| {
+            when.path("/favicon.ico");
+            then.status(200)
+                .header("content-type", icon_type)
+                .body("x".repeat(icon_len));
+        });
+        resolve_url_metadata(&server.url("/page"))
+    }
+
+    #[test]
+    fn resolves_title_and_icon() {
+        let (title, icon) = resolve("<title>Hi</title>", "image/png", 3).unwrap();
+        assert_eq!(title, "Hi");
+        assert_eq!(icon, "data:image/png;base64,eHh4");
+    }
+
+    #[test]
+    fn rejects_icons_that_are_not_images_or_too_big() {
+        for (kind, len) in [("text/html", 3), ("image/png", MAX_ICON_BYTES as usize + 1)] {
+            let (title, icon) = resolve("<title>Hi</title>", kind, len).unwrap();
+            assert_eq!((title.as_str(), icon.as_str()), ("Hi", ""), "{kind}");
+        }
+        let (_, icon) = resolve("", "image/png", MAX_ICON_BYTES as usize).unwrap();
+        assert!(!icon.is_empty());
+    }
+
+    #[test]
+    fn reads_only_the_start_of_a_huge_page() {
+        let filler = "é".repeat(MAX_PAGE_BYTES as usize / 2);
+        let (title, _) = resolve(&format!("<title>Hi</title>{filler}"), "image/png", 3).unwrap();
+        assert_eq!(title, "Hi");
+        let (title, _) = resolve(&format!("{filler}<title>Hi</title>"), "image/png", 3).unwrap();
+        assert_eq!(title, "127.0.0.1");
+    }
 }

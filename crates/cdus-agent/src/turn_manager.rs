@@ -10,6 +10,9 @@ use tracing::{error, info, warn};
 use turn::client::{Client, ClientConfig};
 use webrtc_util::conn::Conn;
 
+/// Receive buffer size: a larger datagram arrives cut off and cannot be decrypted.
+pub const MAX_DATAGRAM: usize = 2048;
+
 pub struct TurnConnection {
     pub local_relayed_addr: SocketAddr,
     pub tx: Sender<Vec<u8>>,   // Send to this to send over TURN
@@ -100,7 +103,7 @@ impl TurnManager {
                 // Notify caller that we are ready
                 let _ = ready_tx.send(relayed_addr);
 
-                let mut buf = [0u8; 2048];
+                let mut buf = [0u8; MAX_DATAGRAM];
                 let mut current_remote_addr = remote_addr;
 
                 loop {

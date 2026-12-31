@@ -72,6 +72,7 @@ type TransferStatus =
   | "transferring"
   | "downloading"
   | "complete"
+  | "paused"
   | "failed"
   | "cancelled"
   | "error"
@@ -737,6 +738,7 @@ async function renderClipboard() {
 async function loadSettings() {
   const deviceNameInput = document.querySelector("#device-name") as HTMLInputElement;
   const syncEnabledInput = document.querySelector("#sync-enabled") as HTMLInputElement;
+  const linkPreviewsInput = document.querySelector("#link-previews") as HTMLInputElement;
   const limitSlider = document.querySelector("#clipboard-limit") as HTMLInputElement;
   const limitValue = document.querySelector("#limit-value");
 
@@ -754,10 +756,12 @@ async function loadSettings() {
     const deviceName: string | null = await invoke("get_state", { key: "device_name" });
     const syncEnabled: string | null = (await invoke("get_setting", { key: "sync_enabled" })) ?? (await invoke("get_state", { key: "sync_enabled" }));
     const limit: string | null = (await invoke("get_setting", { key: "clipboard_limit" })) ?? (await invoke("get_state", { key: "clipboard_limit" }));
+    const linkPreviews: string | null = await invoke("get_state", { key: "link_previews" });
     const telemetryOptIn: boolean = await invoke("get_telemetry_opt_in");
 
     if (deviceName && deviceNameInput) deviceNameInput.value = deviceName;
     if (syncEnabled && syncEnabledInput) syncEnabledInput.checked = syncEnabled === "true";
+    if (linkPreviewsInput) linkPreviewsInput.checked = linkPreviews === "true";
     const telemetryOptInInput = document.querySelector("#telemetry-opt-in") as HTMLInputElement;
     if (telemetryOptInInput) telemetryOptInInput.checked = telemetryOptIn;
     if (limit && limitSlider) {
@@ -792,7 +796,7 @@ async function loadFileHistory() {
     transfers.clear();
     history.forEach((record) => {
       let status = record.status;
-      if (status === "in_progress" || status === "paused" || status === "awaiting_acceptance" || status === "pending") {
+      if (status === "in_progress" || status === "awaiting_acceptance" || status === "pending") {
         status = "error";
       } else if (status === "failed") {
         status = "error";
@@ -875,6 +879,7 @@ function renderFiles() {
     if (transfer.status === "error") statusIcon = "!";
 
     const isFinished = transfer.status === "error" || transfer.status === "complete" || transfer.status === "rejected";
+    const isPaused = transfer.status === "paused";
     
     itemEl.innerHTML = html`
       <div class="transfer-icon">${statusIcon}</div>
@@ -884,13 +889,14 @@ function renderFiles() {
           <span class="transfer-status-text ${transfer.status === "error" ? "error-text" : ""}">${transfer.status}</span>
         </div>
         ${transfer.status === "error" ? html`<div class="error-message">${sanitizeErrorMessage(transfer.error || "Unknown error")}</div>` : ""}
+        ${isPaused ? html`<div class="setting-hint">${transfer.direction === "outgoing" ? "Interrupted. Resume it when the other device is online." : "Interrupted. The sender has to resume it from their device."}</div>` : ""}
         <div class="progress-bar-container small">
           <div class="progress-bar" style="width: ${transfer.progress}%"></div>
         </div>
         <div class="transfer-meta">
           <span>${transfer.direction === "incoming" ? "from" : "to"} ${getDeviceLabel(transfer.nodeId)}</span>
           ${transfer.createdAt ? html`<span class="transfer-time">• ${formatTransferTime(transfer.createdAt)}</span>` : ""}
-          ${!isFinished && transfer.speedMbps ? html`<span style="color: var(--tertiary-color);">${transfer.speedMbps.toFixed(1)} Mbps</span>` : ""}
+          ${!isFinished && !isPaused && transfer.speedMbps ? html`<span style="color: var(--tertiary-color);">${transfer.speedMbps.toFixed(1)} Mbps</span>` : ""}
           <span>${transfer.status === "complete" ? "Done" : transfer.status === "error" ? "Failed" : transfer.status === "rejected" ? "Declined" : `${transfer.progress}%`}</span>
         </div>
       </div>
@@ -901,6 +907,9 @@ function renderFiles() {
             ${transfer.status === "complete" ? html`<button class="open-location-btn dropdown-option" data-id="${transfer.transferId}">Show in Folder</button>` : ""}
             <button class="dismiss-btn dropdown-option" data-id="${transfer.transferId}">Dismiss</button>
             <button class="delete-file-btn danger-option dropdown-option" data-id="${transfer.transferId}">Delete Permanently</button>
+          ` : isPaused ? html`
+            ${transfer.direction === "outgoing" ? html`<button class="resume-btn dropdown-option" data-id="${transfer.transferId}">Resume</button>` : ""}
+            <button class="dismiss-btn dropdown-option" data-id="${transfer.transferId}">Dismiss</button>
           ` : html`
             <button class="cancel-btn danger-option dropdown-option" data-id="${transfer.transferId}">Cancel</button>
           `}
@@ -921,7 +930,13 @@ function renderFiles() {
       dropdown?.classList.toggle("hidden");
     });
 
-    if (isFinished) {
+    if (isFinished || isPaused) {
+      itemEl.querySelector(".resume-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dropdown?.classList.add("hidden");
+        resumeTransfer(transfer.transferId);
+      });
+
       if (transfer.status === "complete") {
         itemEl.querySelector(".open-location-btn")?.addEventListener("click", async (e) => {
           e.stopPropagation();
@@ -977,6 +992,19 @@ function renderFiles() {
     }
     listContainer.appendChild(itemEl);
   });
+}
+
+async function resumeTransfer(transferId: string) {
+  // The agent only confirms the request, so show "paused" until progress arrives.
+  const transfer = transfers.get(transferId);
+  if (transfer) transfer.status = "paused";
+  renderFiles();
+  try {
+    await invoke("resume_file_transfer", { transferId });
+  } catch (err) {
+    console.error("Failed to resume transfer:", err);
+    alert("Could not resume the transfer. Please try again.");
+  }
 }
 
 function getDeviceLabel(nodeId: string): string {
@@ -1275,12 +1303,17 @@ async function startPairingPoll() {
   
   pairingInterval = setInterval(async () => {
     try {
-      const [pin, active, _isInitiator, _remoteLabel, _silent]: [string | null, boolean, boolean, string, boolean] = await invoke("get_pairing_status");
+      const [pin, active, isInitiator, remoteLabel, silent, nodeId]: [string | null, boolean, boolean, string, boolean, string] = await invoke("get_pairing_status");
+      // Another device may have taken over: name the one this PIN belongs to.
+      if (active && currentPairingDevice && currentPairingDevice.id !== nodeId) {
+        showPairingModal({ id: nodeId, name: remoteLabel, os: "Unknown" }, isInitiator, silent);
+      }
       if (pin) {
         const digits = document.querySelectorAll(".pin-digit");
         digits.forEach((el, i) => {
           el.textContent = pin[i];
         });
+        if (confirmPairingBtn?.textContent === "Confirm PIN Matches") confirmPairingBtn.disabled = false;
       }
       if (!active && pairingInterval) {
         clearInterval(pairingInterval);
@@ -1307,7 +1340,7 @@ function showPairingModal(device: any, isInitiator: boolean, silent: boolean = f
       confirmBtn.style.setProperty("display", "none", "important");
     } else {
       confirmBtn.style.setProperty("display", "block", "important");
-      confirmBtn.disabled = false;
+      confirmBtn.disabled = true; // until there is a PIN to compare
       confirmBtn.textContent = "Confirm PIN Matches";
     }
   }
@@ -1614,12 +1647,14 @@ window.addEventListener("DOMContentLoaded", () => {
   document.querySelector("#save-settings-btn")?.addEventListener("click", async () => {
     const deviceName = (document.querySelector("#device-name") as HTMLInputElement).value;
     const syncEnabled = (document.querySelector("#sync-enabled") as HTMLInputElement).checked;
+    const linkPreviews = (document.querySelector("#link-previews") as HTMLInputElement).checked;
     const telemetryOptIn = (document.querySelector("#telemetry-opt-in") as HTMLInputElement).checked;
     const limit = limitSlider.value;
     
     try {
       await invoke("set_state", { key: "device_name", value: deviceName });
       await invoke("update_setting", { key: "sync_enabled", value: syncEnabled.toString() });
+      await invoke("set_state", { key: "link_previews", value: linkPreviews.toString() });
       await invoke("set_telemetry_opt_in", { optIn: telemetryOptIn });
       await invoke("update_setting", { key: "clipboard_limit", value: limit });
       alert("Settings saved successfully!");
@@ -1701,7 +1736,7 @@ window.addEventListener("DOMContentLoaded", () => {
         { facingMode: "user" },
         { fps: 10, qrbox: { width: 250, height: 250 } },
         async (decodedText) => {
-          console.log("QR Decoded:", decodedText);
+          console.log("QR decoded");
           stopScanQr();
 
           // Show connecting feedback
@@ -1749,7 +1784,11 @@ window.addEventListener("DOMContentLoaded", () => {
 
   cancelPairingBtn?.addEventListener("click", async () => {
     try {
-      await invoke("confirm_pairing", { accepted: false });
+      // A scanned device has no ID here until the first poll.
+      if (currentPairingDevice?.id === "remote") {
+        currentPairingDevice.id = (await invoke<any[]>("get_pairing_status"))[5];
+      }
+      await invoke("confirm_pairing", { nodeId: currentPairingDevice?.id ?? "", accepted: false });
     } catch (err) {
       console.error("Failed to cancel pairing on agent:", err);
     }
@@ -1763,7 +1802,7 @@ window.addEventListener("DOMContentLoaded", () => {
       try {
         confirmPairingBtn!.disabled = true;
         confirmPairingBtn!.textContent = "Waiting for other device...";
-        await invoke("confirm_pairing", { accepted: true });
+        await invoke("confirm_pairing", { nodeId: currentPairingDevice.id, accepted: true });
       } catch (err) {
         console.error("Failed to confirm pairing on agent:", err);
         alert("Failed to confirm pairing.");
@@ -1811,10 +1850,10 @@ window.addEventListener("DOMContentLoaded", () => {
   setInterval(async () => {
     if (pairingModal?.classList.contains("hidden")) {
       try {
-        const status: [string | null, boolean, boolean, string, boolean] = await invoke("get_pairing_status");
-        const [pin, active, isInitiator, remoteLabel, silent] = status;
+        const status: [string | null, boolean, boolean, string, boolean, string] = await invoke("get_pairing_status");
+        const [pin, active, isInitiator, remoteLabel, silent, nodeId] = status;
         if (active && pin && !silent) {
-          showPairingModal({ id: "remote", name: remoteLabel, os: "Unknown" }, isInitiator, silent);
+          showPairingModal({ id: nodeId, name: remoteLabel, os: "Unknown" }, isInitiator, silent);
           if (pin) {
             const digits = document.querySelectorAll(".pin-digit");
             digits.forEach((el, i) => {
@@ -1954,7 +1993,7 @@ window.addEventListener("DOMContentLoaded", () => {
       if (progressFilename) progressFilename.textContent = transfer.fileName;
       
       transfer.progress = Math.round(progress);
-      if (transfer.status === "pending" || transfer.status === "preparing" || transfer.status === "hashing") transfer.status = "active";
+      if (transfer.status === "pending" || transfer.status === "preparing" || transfer.status === "hashing" || transfer.status === "paused") transfer.status = "active";
       renderFiles();
     }
   });
@@ -1973,25 +2012,28 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  listen("file-transfer-error", (event: any) => {
+  listen("file-transfer-error", async (event: any) => {
     const [transferId, error] = event.payload;
+    // The event does not say whether the transfer can continue; its record does.
+    const history: any[] = await invoke<any[]>("get_file_transfer_history", { limit: 50 }).catch(() => []);
+    const record = history.find(r => r.transfer_id === transferId);
+    const paused = record?.status === "paused";
+    const outgoing = (record ?? transfers.get(transferId))?.direction === "outgoing";
     
     showErrorModal(
-      "File Transfer Failed",
-      "We couldn't complete the file transfer. Please make sure the other device is online, has CDUS open, and has enough storage space.",
+      paused ? "File Transfer Paused" : "File Transfer Failed",
+      paused && !outgoing
+        ? "The file transfer was interrupted. The sender has to resume it from their device."
+        : "We couldn't complete the file transfer. Please make sure the other device is online, has CDUS open, and has enough storage space.",
       error || "Unknown transfer error",
-      transferId ? () => {
-        invoke("resume_file_transfer", { transferId }).catch(err => {
-          console.error("Failed to resume transfer:", err);
-        });
-      } : undefined,
+      outgoing ? () => resumeTransfer(transferId) : undefined,
       "https://github.com/rohanakode490/cdus/blob/main/docs/troubleshooting.md"
     );
     hideProgressToast();
     
     const transfer = transfers.get(transferId);
     if (transfer) {
-      transfer.status = "error";
+      transfer.status = paused ? "paused" : "error";
       transfer.error = error;
       renderFiles();
     }
@@ -2065,7 +2107,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   listen("notification-mirrored", (event: any) => {
-    console.log("UI: Received notification-mirrored", event.payload);
+    console.log("UI: Received notification-mirrored", event.payload.key);
     const payload = event.payload;
     activeNotifications = activeNotifications.filter(n => n.key !== payload.key);
     activeNotifications.push(payload);
@@ -2086,7 +2128,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   listen("setting-changed", (event: any) => {
-    console.log("UI: Received setting-changed", event.payload);
+    console.log("UI: Received setting-changed", event.payload[0]);
     const [key, value] = event.payload;
     if (key === "sync_enabled") {
       const syncEnabledInput = document.querySelector("#sync-enabled") as HTMLInputElement;
@@ -2118,7 +2160,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   listen("note-updated", (event: any) => {
-    console.log("UI: Received note-updated", event.payload);
+    console.log("UI: Received note-updated", event.payload.doc_id);
     const updatedNote: NoteRecord = event.payload;
     const idx = allNotes.findIndex(n => n.doc_id === updatedNote.doc_id);
     if (idx >= 0) {
@@ -2654,7 +2696,7 @@ window.addEventListener("DOMContentLoaded", () => {
     if (item.type === "clipboard") {
       try {
         await invoke("set_clipboard", { content: item.text });
-        addAuditLog("sync", `Copied text from search overlay to clipboard: ${item.text.substring(0, 30)}...`);
+        addAuditLog("sync", "Copied text from search overlay to clipboard");
         closeSearch();
       } catch (err) {
         console.error("Failed to copy search item to clipboard:", err);
@@ -2775,12 +2817,12 @@ window.addEventListener("DOMContentLoaded", () => {
         
         if (feedbackStatus) {
           feedbackStatus.className = "setting-hint feedback-status-success";
-          feedbackStatus.textContent = "Thank you! Your feedback has been submitted successfully.";
+          feedbackStatus.textContent = "Thank you! Your feedback is being sent. The Audit Log will show whether it arrived.";
         }
         
         setTimeout(() => {
           closeFeedback();
-        }, 1500);
+        }, 4000);
       } catch (err) {
         console.error("Failed to submit feedback:", err);
         if (feedbackStatus) {

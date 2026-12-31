@@ -26,14 +26,13 @@ class CdusNotificationListenerService : NotificationListenerService() {
             val currentInstance = instance
             if (currentInstance != null) {
                 try {
-                    currentInstance.cancelAllNotifications() // Fallback or cancel specific? cancelNotification is API 21+
                     currentInstance.cancelNotification(key)
                     Logger.i("Successfully dismissed notification with key: $key")
                 } catch (e: Exception) {
                     Logger.e("Failed to cancel notification: ${e.message}")
                 }
             } else {
-                Logger.w("CdusNotificationListenerService instance is not running, cannot dismiss: $key")
+                Logger.w("CdusNotificationListenerService instance is not running, cannot dismiss")
             }
         }
     }
@@ -95,7 +94,7 @@ class CdusNotificationListenerService : NotificationListenerService() {
             // UniFFI call must run on Dispatchers.IO context
             CoroutineScope(Dispatchers.IO).launch {
                 if (!isOngoing) {
-                    Logger.d("Mirroring notification: $appName, Title: $title, Key: $key, isOngoing: $isOngoing, onlyAlertOnce: $onlyAlertOnce")
+                    Logger.d("Mirroring notification: $appName, isOngoing: $isOngoing, onlyAlertOnce: $onlyAlertOnce")
                 }
                 sendNotificationMirror(
                     key = key,

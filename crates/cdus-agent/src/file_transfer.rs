@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::store::{Store, TransferRecord};
 use anyhow::{anyhow, Result};
 use blake3;
 use cdus_common::{
@@ -28,12 +28,24 @@ pub struct ChunkMeta {
 }
 
 pub const MAX_TIMEOUT_RETRIES: u32 = 12; // 12 * 5s = 60s total timeout for inactivity
+/// Largest frame a peer may send. Fits the missing-chunk list of `MAX_CHUNKS`.
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CHUNK_SIZE: u32 = 4 * 1024 * 1024;
+/// 1 TiB at the 256 KB chunks we send.
+const MAX_CHUNKS: u64 = 4 * 1024 * 1024;
+/// How long a repeated request waits for the first run to end. A receiver that lost its
+/// connection without noticing stops by itself after the 60s above.
+const PREVIOUS_RUN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 65 });
+
+/// Why a transfer was stopped from outside; `None` if the user did it here.
+type CancelReason = Option<&'static str>;
+const CANCELLED_BY_PEER: CancelReason = Some("Cancelled by the other device");
 
 pub struct FileTransferManager {
     pub db: Arc<Store>,
     pub progress_tx: Sender<ProgressEvent>,
     pub pending_decisions: Mutex<HashMap<String, Sender<bool>>>,
-    pub cancel_tokens: Mutex<HashMap<String, Sender<()>>>,
+    pub cancel_tokens: Mutex<HashMap<String, Sender<CancelReason>>>,
     pub crash_tokens: Mutex<HashMap<String, Sender<()>>>,
     pub crash_triggers: Mutex<HashMap<String, u64>>,
     pub active_transfers: Mutex<usize>,
@@ -84,12 +96,19 @@ impl FileTransferManager {
         rx
     }
 
-    pub fn register_transfer(&self, transfer_id: String) -> (Receiver<()>, Receiver<()>) {
+    /// `None` if the transfer is already running.
+    pub fn register_transfer(
+        &self,
+        transfer_id: String,
+    ) -> Option<(Receiver<CancelReason>, Receiver<()>)> {
         let (cancel_tx, cancel_rx) = flume::bounded(1);
         let (crash_tx, crash_rx) = flume::bounded(1);
 
         {
             let mut tokens = self.cancel_tokens.lock();
+            if tokens.contains_key(&transfer_id) {
+                return None;
+            }
             tokens.insert(transfer_id.clone(), cancel_tx);
         }
         {
@@ -116,7 +135,7 @@ impl FileTransferManager {
             }
         }
 
-        (cancel_rx, crash_rx)
+        Some((cancel_rx, crash_rx))
     }
 
     pub fn unregister_transfer(&self, transfer_id: &str) {
@@ -146,14 +165,15 @@ impl FileTransferManager {
     }
 
     pub fn cancel_transfer(&self, transfer_id: &str) {
-        let tx_opt = {
-            let mut tokens = self.cancel_tokens.lock();
-            tokens.remove(transfer_id)
-        };
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(());
-        }
+        self.send_cancel(transfer_id, None);
         self.handle_decision(transfer_id, false);
+    }
+
+    /// The token stays registered: it also marks the transfer as running.
+    fn send_cancel(&self, transfer_id: &str, reason: CancelReason) {
+        if let Some(tx) = self.cancel_tokens.lock().get(transfer_id) {
+            let _ = tx.try_send(reason);
+        }
     }
 
     pub fn cancel_all_transfers_for_peer(&self, peer_id: &str) {
@@ -163,7 +183,9 @@ impl FileTransferManager {
                     "Cancelling active transfer {} for disconnected peer {}",
                     t.transfer_id, peer_id
                 );
-                self.cancel_transfer(&t.transfer_id);
+                self.send_cancel(&t.transfer_id, Some("Peer disconnected"));
+                // Ends the question to the user without counting as a decline.
+                self.pending_decisions.lock().remove(&t.transfer_id);
             }
         }
     }
@@ -222,6 +244,49 @@ pub trait FileStream {
     fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage>;
 }
 
+/// Remembers whether the last call failed: a lost connection can be resumed, other errors cannot.
+struct TrackedStream<'a> {
+    inner: &'a mut dyn FileStream,
+    lost: bool,
+}
+
+impl TrackedStream<'_> {
+    fn track<T>(&mut self, res: Result<T>) -> Result<T> {
+        self.lost = res.is_err();
+        res
+    }
+}
+
+impl FileStream for TrackedStream<'_> {
+    fn write_message(&mut self, msg: &FileMessage) -> Result<()> {
+        let res = self.inner.write_message(msg);
+        self.track(res)
+    }
+    fn read_message(&mut self) -> Result<FileMessage> {
+        let res = self.inner.read_message();
+        self.track(res)
+    }
+    fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage> {
+        let res = self.inner.read_message_timeout(timeout);
+        self.track(res)
+    }
+}
+
+async fn read_frame(reader: &mut (impl futures::AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes).await?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame of {} bytes is too large", len),
+        ));
+    }
+    let mut data = vec![0u8; len];
+    reader.read_exact(&mut data).await?;
+    Ok(data)
+}
+
 pub struct Libp2pFileStream {
     pub tx: Sender<FileMessage>,
     pub rx: Receiver<FileMessage>,
@@ -267,20 +332,15 @@ impl Libp2pFileStream {
 
             let read_task = async move {
                 loop {
-                    let mut len_bytes = [0u8; 4];
-                    if let Err(e) = read_half.read_exact(&mut len_bytes).await {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            error!("Libp2pWorker: read length error: {}", e);
+                    let data = match read_frame(&mut read_half).await {
+                        Ok(data) => data,
+                        Err(e) => {
+                            if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                                error!("Libp2pWorker: read error: {}", e);
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    let len = u32::from_be_bytes(len_bytes) as usize;
-
-                    let mut data = vec![0u8; len];
-                    if let Err(e) = read_half.read_exact(&mut data).await {
-                        error!("Libp2pWorker: read body error: {}", e);
-                        break;
-                    }
+                    };
 
                     match FileMessage::from_slice(&data) {
                         Ok(msg) => {
@@ -375,11 +435,17 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Whether a file of `total_bytes` can be sent in chunks of `chunk_size`.
+fn valid_sizes(total_bytes: u64, chunk_size: u32) -> bool {
+    (1..=MAX_CHUNK_SIZE).contains(&chunk_size)
+        && total_bytes.div_ceil(chunk_size as u64) <= MAX_CHUNKS
+}
+
 pub fn compute_chunk_plan(total_bytes: u64, chunk_size: u32) -> Vec<ChunkMeta> {
     let mut chunks = Vec::new();
     let mut offset = 0u64;
     let mut index = 0u32;
-    while offset < total_bytes {
+    while offset < total_bytes && chunk_size > 0 {
         let length = std::cmp::min(chunk_size as u64, total_bytes - offset) as u32;
         chunks.push(ChunkMeta {
             index,
@@ -427,6 +493,12 @@ pub fn part_path(download_dir: &Path, transfer_id: &str) -> PathBuf {
     ))
 }
 
+pub(crate) fn remove_part_file(transfer: &TransferRecord) {
+    if let Some(dir) = Path::new(&transfer.file_path).parent() {
+        let _ = fs::remove_file(part_path(dir, &transfer.transfer_id));
+    }
+}
+
 pub fn cleanup_stale_transfers(db: &Store) -> Result<()> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -436,12 +508,7 @@ pub fn cleanup_stale_transfers(db: &Store) -> Result<()> {
     let stale = db.get_transfers_older_than(cutoff, &["paused", "pending"])?;
     for transfer in stale {
         info!("Cleaning up stale transfer: {}", transfer.transfer_id);
-        if let Some(dir) = Path::new(&transfer.file_path).parent() {
-            let part_path = part_path(dir, &transfer.transfer_id);
-            if part_path.exists() {
-                let _ = std::fs::remove_file(part_path);
-            }
-        }
+        remove_part_file(&transfer);
         db.update_transfer_status(&transfer.transfer_id, "failed")?;
     }
     Ok(())
@@ -460,17 +527,92 @@ pub fn handle_incoming_transfer_with_manager(
         peer_id
     );
     let mut stream = stream;
-    let res = handle_incoming_transfer_inner(
-        &mut *stream,
-        Arc::clone(&db),
-        download_dir,
-        Arc::clone(&manager),
-        &peer_id,
-    );
+    let mut stream = TrackedStream {
+        inner: &mut *stream,
+        lost: false,
+    };
+    let res = read_transfer_request(&mut stream, &db, &download_dir, &peer_id).and_then(|req| {
+        let transfer_id = req.transfer_id.clone();
+        let start = std::time::Instant::now();
+        let tokens = loop {
+            if let Some(tokens) = manager.register_transfer(transfer_id.clone()) {
+                break tokens;
+            }
+            if start.elapsed() > PREVIOUS_RUN_TIMEOUT {
+                return refuse(&mut stream, &transfer_id, "Transfer is already running");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let res = handle_incoming_transfer_inner(
+            &mut stream,
+            Arc::clone(&db),
+            download_dir,
+            Arc::clone(&manager),
+            &peer_id,
+            req,
+            tokens,
+        );
+        finish_transfer(&db, &manager, &transfer_id, &res, stream.lost);
+        res
+    });
     if let Err(ref e) = res {
         error!("Incoming transfer failed: {}", e);
     }
     res
+}
+
+/// Settles a transfer that stopped without a final status and reports a failure to the UI.
+/// `lost` means the connection broke, so it is paused and can be resumed.
+fn finish_transfer(
+    db: &Store,
+    manager: &FileTransferManager,
+    transfer_id: &str,
+    res: &Result<()>,
+    lost: bool,
+) {
+    let mut failed = None;
+    if let Ok(Some(rec)) = db.get_transfer(transfer_id) {
+        let unsettled = rec.status == "in_progress"
+            || rec.status == "awaiting_acceptance"
+            || rec.status == "pending";
+        if let Err(e) = res {
+            let err_msg = format!("{}", e);
+            if unsettled && lost {
+                let _ = db.update_transfer_status(transfer_id, "paused");
+            } else if rec.status != "paused" {
+                if unsettled {
+                    let _ = db.update_transfer_status_error(transfer_id, &err_msg);
+                }
+                remove_part_file(&rec);
+            }
+            failed = Some(ProgressEvent::Failed {
+                transfer_id: transfer_id.to_string(),
+                reason: err_msg,
+            });
+        } else if unsettled {
+            let _ = db.update_transfer_status(transfer_id, "paused");
+        }
+    }
+    // Only now may another run of this transfer start.
+    manager.unregister_transfer(transfer_id);
+    if let Some(event) = failed {
+        let _ = manager.progress_tx.send(event);
+    }
+}
+
+/// Pauses a transfer that was stopped from outside. Everyone but the user who
+/// cancelled it needs to be told, so any other reason is an error.
+fn stop_transfer(db: &Store, transfer_id: &str, reason: CancelReason) -> Result<()> {
+    db.update_transfer_status(transfer_id, "paused")?;
+    reason.map_or(Ok(()), |reason| Err(anyhow!(reason)))
+}
+
+fn refuse<T>(stream: &mut dyn FileStream, transfer_id: &str, reason: &str) -> Result<T> {
+    let _ = stream.write_message(&FileMessage::Error(TransferError {
+        transfer_id: transfer_id.to_string(),
+        reason: reason.to_string(),
+    }));
+    Err(anyhow!("{}", reason))
 }
 
 pub const BENCHMARK_ID: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
@@ -487,19 +629,16 @@ fn generate_benchmark_chunk(index: u32, length: u32) -> Vec<u8> {
     data
 }
 
-fn handle_incoming_transfer_inner(
+/// Reads the peer's request, refuses it if it is invalid, and records a new transfer.
+fn read_transfer_request(
     stream: &mut dyn FileStream,
-    db: Arc<Store>,
-    download_dir: PathBuf,
-    manager: Arc<FileTransferManager>,
+    db: &Store,
+    download_dir: &Path,
     peer_id: &str,
-) -> Result<()> {
+) -> Result<TransferRequest> {
     let req = match stream.read_message() {
         Ok(FileMessage::Request(r)) => r,
-        Ok(m) => {
-            error!("Expected TransferRequest, got {:?}", m);
-            return Err(anyhow!("Expected TransferRequest, got {:?}", m));
-        }
+        Ok(_) => return Err(anyhow!("Expected TransferRequest")),
         Err(e) => {
             error!("Failed to read TransferRequest: {}", e);
             return Err(e);
@@ -513,7 +652,23 @@ fn handle_incoming_transfer_inner(
         transfer_id, req.total_bytes
     );
 
+    if !valid_sizes(req.total_bytes, req.chunk_size) {
+        return refuse(stream, &transfer_id, "Invalid file or chunk size");
+    }
+
+    let existing = db.get_transfer(&transfer_id)?;
     if !is_benchmark {
+        // The peer picks the ID: it must not reach a transfer that is not the same one.
+        if existing.as_ref().is_some_and(|t| {
+            t.direction != "incoming"
+                || t.peer_node_id != peer_id
+                || t.total_bytes as u64 != req.total_bytes
+                || t.chunk_size as u32 != req.chunk_size
+                || t.file_hash != req.file_hash
+        }) {
+            return refuse(stream, &transfer_id, "Transfer ID is already in use");
+        }
+
         let disks = Disks::new_with_refreshed_list();
         let available_space = disks
             .iter()
@@ -521,17 +676,15 @@ fn handle_incoming_transfer_inner(
             .map(|d| d.available_space())
             .max()
             .unwrap_or(u64::MAX);
+        let already_here =
+            fs::metadata(part_path(download_dir, &transfer_id)).map_or(0, |m| m.len());
 
-        if req.total_bytes > (available_space as f64 * 0.9) as u64 {
-            let _ = stream.write_message(&FileMessage::Error(TransferError {
-                transfer_id: transfer_id.clone(),
-                reason: "Insufficient disk space".to_string(),
-            }));
-            return Err(anyhow!("Insufficient disk space"));
+        if req.total_bytes.saturating_sub(already_here) > (available_space as f64 * 0.9) as u64 {
+            return refuse(stream, &transfer_id, "Insufficient disk space");
         }
     }
 
-    if db.get_transfer(&transfer_id)?.is_none() {
+    if existing.is_none() {
         db.create_transfer(
             &transfer_id,
             "incoming",
@@ -553,9 +706,22 @@ fn handle_incoming_transfer_inner(
             db.insert_chunks_batch(&transfer_id, &db_chunks)?;
         }
     }
+    Ok(req)
+}
+
+fn handle_incoming_transfer_inner(
+    stream: &mut dyn FileStream,
+    db: Arc<Store>,
+    download_dir: PathBuf,
+    manager: Arc<FileTransferManager>,
+    peer_id: &str,
+    req: TransferRequest,
+    (cancel_rx, crash_rx): (Receiver<CancelReason>, Receiver<()>),
+) -> Result<()> {
+    let transfer_id = req.transfer_id.clone();
+    let is_benchmark = transfer_id == BENCHMARK_ID;
 
     let decision_rx = manager.add_pending_decision(transfer_id.clone());
-    let (cancel_rx, crash_rx) = manager.register_transfer(transfer_id.clone());
     manager.progress_tx.send(ProgressEvent::IncomingRequest {
         transfer_id: transfer_id.clone(),
         node_id: peer_id.to_string(),
@@ -572,13 +738,10 @@ fn handle_incoming_transfer_inner(
         match decision_rx.recv_timeout(Duration::from_secs(120)) {
             Ok(a) => a,
             Err(_) => {
+                if let Ok(Some(reason)) = cancel_rx.try_recv() {
+                    return Err(anyhow!(reason));
+                }
                 error!("User decision timeout for {}", transfer_id);
-                let _ = db.update_transfer_status_error(&transfer_id, "User decision timeout");
-                let _ = manager.progress_tx.send(ProgressEvent::Failed {
-                    transfer_id: transfer_id.clone(),
-                    reason: "User decision timeout".to_string(),
-                });
-                manager.unregister_transfer(&transfer_id);
                 return Err(anyhow!("User decision timeout"));
             }
         }
@@ -587,11 +750,13 @@ fn handle_incoming_transfer_inner(
 
     let mut resume_from = 0;
     let mut missing_chunks = None;
+    let mut resuming = false;
     if accepted && !is_benchmark {
         if let Some(existing) = db.get_transfer(&transfer_id)? {
             if (existing.status == "in_progress" || existing.status == "paused")
                 && part_path(&download_dir, &transfer_id).exists()
             {
+                resuming = true;
                 resume_from = existing.bytes_confirmed as u64;
                 // Query missing chunks for selective resume
                 let missing = db.get_incomplete_chunks(&transfer_id)?;
@@ -609,6 +774,10 @@ fn handle_incoming_transfer_inner(
         }
     }
 
+    if accepted && !resuming {
+        db.reset_transfer_progress(&transfer_id)?;
+    }
+
     info!("Sending Acceptance message for {}", transfer_id);
     stream.write_message(&FileMessage::Acceptance(TransferAcceptance {
         transfer_id: transfer_id.clone(),
@@ -618,7 +787,7 @@ fn handle_incoming_transfer_inner(
     }))?;
     if !accepted {
         db.update_transfer_status(&transfer_id, "declined")?;
-        manager.unregister_transfer(&transfer_id);
+        let _ = fs::remove_file(part_path(&download_dir, &transfer_id));
         return Ok(());
     }
 
@@ -641,7 +810,7 @@ fn handle_incoming_transfer_inner(
         let mut f = OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(false)
+            .truncate(!resuming)
             .open(&part_path)?;
         if resume_from > 0 {
             f.seek(SeekFrom::Start(resume_from))?;
@@ -661,8 +830,8 @@ fn handle_incoming_transfer_inner(
 
     info!("Starting receive loop for {}", transfer_id);
     let mut timeout_count = 0;
-    let loop_res = loop {
-        if cancel_rx.try_recv().is_ok() {
+    loop {
+        if let Ok(reason) = cancel_rx.try_recv() {
             info!(
                 "Incoming transfer {} cancelled by user (receiver loop)",
                 transfer_id
@@ -670,7 +839,7 @@ fn handle_incoming_transfer_inner(
             let _ = stream.write_message(&FileMessage::Cancel {
                 transfer_id: transfer_id.clone(),
             });
-            break Ok(());
+            break stop_transfer(&db, &transfer_id, reason);
         }
         if crash_rx.try_recv().is_ok() {
             error!("Incoming transfer {} SIMULATED CRASH", transfer_id);
@@ -681,17 +850,25 @@ fn handle_incoming_transfer_inner(
             Ok(FileMessage::Chunk(chunk)) => {
                 timeout_count = 0;
                 let plaintext = chunk.data;
-                let computed_hash = blake3::hash(&plaintext).to_hex().to_string();
-                if computed_hash != chunk.chunk_hash {
+                let offset = chunk.chunk_index as u64 * req.chunk_size as u64;
+                let in_range = chunk.byte_offset == offset
+                    && offset < req.total_bytes
+                    && plaintext.len() as u64
+                        == std::cmp::min(req.chunk_size as u64, req.total_bytes - offset);
+                let problem = if !in_range {
+                    Some("out of range")
+                } else if blake3::hash(&plaintext).to_hex().as_str() != chunk.chunk_hash {
+                    Some("hash mismatch")
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
                     let _ = stream.write_message(&FileMessage::Error(TransferError {
                         transfer_id: transfer_id.clone(),
-                        reason: format!("chunk {} hash mismatch", chunk.chunk_index),
+                        reason: format!("chunk {} {}", chunk.chunk_index, problem),
                     }));
-                    db.update_transfer_status_error(&transfer_id, "chunk hash mismatch")?;
-                    if !is_benchmark {
-                        let _ = fs::remove_file(&part_path);
-                    }
-                    break Err(anyhow!("Chunk hash mismatch"));
+                    db.update_transfer_status_error(&transfer_id, &format!("chunk {}", problem))?;
+                    break Err(anyhow!("Chunk {}", problem));
                 }
                 if let Some(ref mut f) = file_opt {
                     f.seek(SeekFrom::Start(chunk.byte_offset))?;
@@ -729,7 +906,6 @@ fn handle_incoming_transfer_inner(
                             reason: "whole file hash mismatch".into(),
                         }));
                         db.update_transfer_status_error(&transfer_id, "file hash mismatch")?;
-                        let _ = fs::remove_file(&part_path);
                         break Err(anyhow!("Whole file hash mismatch"));
                     }
                     // The name may have been taken since the transfer started: reserve a
@@ -762,7 +938,7 @@ fn handle_incoming_transfer_inner(
             }
             Ok(FileMessage::Cancel { .. }) => {
                 info!("Incoming transfer {} cancelled by remote", transfer_id);
-                break Ok(());
+                break stop_transfer(&db, &transfer_id, CANCELLED_BY_PEER);
             }
             Ok(FileMessage::Error(e)) => {
                 error!(
@@ -798,27 +974,7 @@ fn handle_incoming_transfer_inner(
                 break Err(e);
             }
         }
-    };
-
-    manager.unregister_transfer(&transfer_id);
-    if let Ok(Some(rec)) = db.get_transfer(&transfer_id) {
-        if rec.status == "in_progress"
-            || rec.status == "awaiting_acceptance"
-            || rec.status == "pending"
-        {
-            if let Err(ref e) = loop_res {
-                let err_msg = format!("{}", e);
-                let _ = db.update_transfer_status_error(&transfer_id, &err_msg);
-                let _ = manager.progress_tx.send(ProgressEvent::Failed {
-                    transfer_id: transfer_id.clone(),
-                    reason: err_msg,
-                });
-            } else {
-                let _ = db.update_transfer_status(&transfer_id, "paused");
-            }
-        }
     }
-    loop_res
 }
 
 pub fn handle_outgoing_transfer(
@@ -828,33 +984,22 @@ pub fn handle_outgoing_transfer(
     manager: Arc<FileTransferManager>,
 ) -> Result<()> {
     info!("handle_outgoing_transfer started for {}", transfer_id);
-    let (cancel_rx, crash_rx) = manager.register_transfer(transfer_id.clone());
+    let Some((cancel_rx, crash_rx)) = manager.register_transfer(transfer_id.clone()) else {
+        return Err(anyhow!("Transfer is already running"));
+    };
+    let mut stream = TrackedStream {
+        inner: &mut *stream,
+        lost: false,
+    };
     let res = handle_outgoing_transfer_inner(
-        &mut *stream,
+        &mut stream,
         Arc::clone(&db),
         transfer_id.clone(),
         Arc::clone(&manager),
         cancel_rx,
         crash_rx,
     );
-    manager.unregister_transfer(&transfer_id);
-    if let Ok(Some(rec)) = db.get_transfer(&transfer_id) {
-        if rec.status == "in_progress"
-            || rec.status == "awaiting_acceptance"
-            || rec.status == "pending"
-        {
-            if let Err(ref e) = res {
-                let err_msg = format!("{}", e);
-                let _ = db.update_transfer_status_error(&transfer_id, &err_msg);
-                let _ = manager.progress_tx.send(ProgressEvent::Failed {
-                    transfer_id: transfer_id.clone(),
-                    reason: err_msg,
-                });
-            } else {
-                let _ = db.update_transfer_status(&transfer_id, "paused");
-            }
-        }
-    }
+    finish_transfer(&db, &manager, &transfer_id, &res, stream.lost);
     res
 }
 
@@ -863,7 +1008,7 @@ fn handle_outgoing_transfer_inner(
     db: Arc<Store>,
     transfer_id: String,
     manager: Arc<FileTransferManager>,
-    cancel_rx: Receiver<()>,
+    cancel_rx: Receiver<CancelReason>,
     crash_rx: Receiver<()>,
 ) -> Result<()> {
     info!("handle_outgoing_transfer_inner started for {}", transfer_id);
@@ -871,6 +1016,10 @@ fn handle_outgoing_transfer_inner(
         .get_transfer(&transfer_id)?
         .ok_or_else(|| anyhow!("Transfer not found in DB"))?;
     let is_benchmark = transfer_id == BENCHMARK_ID;
+
+    if !valid_sizes(record.total_bytes as u64, record.chunk_size as u32) {
+        return Err(anyhow!("Invalid file or chunk size"));
+    }
 
     let mut file_opt = if !is_benchmark {
         let file_path = PathBuf::from(&record.file_path);
@@ -934,13 +1083,13 @@ fn handle_outgoing_transfer_inner(
     let mut pending_acks: usize = 0;
 
     for chunk_meta in chunk_plan {
-        if cancel_rx.try_recv().is_ok() {
+        if let Ok(reason) = cancel_rx.try_recv() {
             info!("Outgoing transfer {} cancelled by user", transfer_id);
             let _ = stream.write_message(&FileMessage::Cancel {
                 transfer_id: transfer_id.clone(),
             });
             thread::sleep(Duration::from_millis(50));
-            return Ok(());
+            return stop_transfer(&db, &transfer_id, reason);
         }
         if crash_rx.try_recv().is_ok() {
             error!("Outgoing transfer {} SIMULATED CRASH", transfer_id);
@@ -960,7 +1109,7 @@ fn handle_outgoing_transfer_inner(
 
         let mut timeout_count = 0;
         while pending_acks >= max_pending_acks {
-            if cancel_rx.try_recv().is_ok() {
+            if let Ok(reason) = cancel_rx.try_recv() {
                 info!(
                     "Outgoing transfer {} cancelled by user (during flow control)",
                     transfer_id
@@ -969,7 +1118,7 @@ fn handle_outgoing_transfer_inner(
                     transfer_id: transfer_id.clone(),
                 });
                 thread::sleep(Duration::from_millis(50));
-                return Ok(());
+                return stop_transfer(&db, &transfer_id, reason);
             }
             if crash_rx.try_recv().is_ok() {
                 error!(
@@ -990,7 +1139,9 @@ fn handle_outgoing_transfer_inner(
                     });
                 }
                 Ok(FileMessage::Error(e)) => return Err(anyhow!("Receiver error: {}", e.reason)),
-                Ok(FileMessage::Cancel { .. }) => return Ok(()),
+                Ok(FileMessage::Cancel { .. }) => {
+                    return stop_transfer(&db, &transfer_id, CANCELLED_BY_PEER)
+                }
                 Err(e)
                     if e.to_string().to_lowercase().contains("timeout")
                         || e.to_string().to_lowercase().contains("timed out")
@@ -1041,7 +1192,7 @@ fn handle_outgoing_transfer_inner(
 
     let mut timeout_count = 0;
     while pending_acks > 0 {
-        if cancel_rx.try_recv().is_ok() {
+        if let Ok(reason) = cancel_rx.try_recv() {
             info!(
                 "Outgoing transfer {} cancelled by user (during final drain)",
                 transfer_id
@@ -1050,7 +1201,7 @@ fn handle_outgoing_transfer_inner(
                 transfer_id: transfer_id.clone(),
             });
             thread::sleep(Duration::from_millis(50));
-            return Ok(());
+            return stop_transfer(&db, &transfer_id, reason);
         }
         if crash_rx.try_recv().is_ok() {
             error!(
@@ -1071,7 +1222,9 @@ fn handle_outgoing_transfer_inner(
                 });
             }
             Ok(FileMessage::Error(e)) => return Err(anyhow!("Receiver error: {}", e.reason)),
-            Ok(FileMessage::Cancel { .. }) => return Ok(()),
+            Ok(FileMessage::Cancel { .. }) => {
+                return stop_transfer(&db, &transfer_id, CANCELLED_BY_PEER)
+            }
             Err(e)
                 if e.to_string().to_lowercase().contains("timeout")
                     || e.to_string().to_lowercase().contains("timed out")
@@ -1113,13 +1266,7 @@ fn handle_outgoing_transfer_inner(
                 },
             });
         }
-        FileMessage::Error(e) => {
-            db.update_transfer_status_error(&transfer_id, &e.reason)?;
-            let _ = manager.progress_tx.send(ProgressEvent::Failed {
-                transfer_id,
-                reason: e.reason,
-            });
-        }
+        FileMessage::Error(e) => return Err(anyhow!("Receiver error: {}", e.reason)),
         _ => return Err(anyhow!("Unexpected final message")),
     }
     Ok(())
@@ -1327,7 +1474,7 @@ mod tests {
             &dest_path.to_string_lossy(),
             "resume_test.bin",
             file_content.len() as u64,
-            1024,
+            10,
             &file_hash,
         )?;
         store2.update_bytes_confirmed(&transfer_id, first_part.len() as u64)?;
@@ -2027,6 +2174,9 @@ mod tests {
         let _ = tracing_subscriber::fmt::try_init();
         let dir = tempdir()?;
         let store = Arc::new(Store::init(dir.path())?);
+        let receiver_dir = tempdir()?;
+        let receiver_store = Arc::new(Store::init(receiver_dir.path())?);
+        let (receiver_manager, _seen) = self::manager(&receiver_store);
         let (prog_tx, _prog_rx) = flume::unbounded();
         let manager = Arc::new(FileTransferManager::new(Arc::clone(&store), prog_tx));
 
@@ -2034,6 +2184,8 @@ mod tests {
 
         for i in 0..4 {
             let store_c = Arc::clone(&store);
+            let r_store = Arc::clone(&receiver_store);
+            let r_manager = Arc::clone(&receiver_manager);
             let manager_c = Arc::clone(&manager);
             let h = thread::spawn(move || {
                 let dir_c = tempdir().unwrap();
@@ -2068,8 +2220,7 @@ mod tests {
                     handle_outgoing_transfer(stream1, s_store, s_id, s_manager)
                 });
 
-                let r_store = Arc::clone(&store_c);
-                let r_manager = Arc::clone(&manager_c);
+                let accepting = Arc::clone(&r_manager);
                 let r_dir = dir_c.path().to_path_buf();
                 let receiver = thread::spawn(move || {
                     handle_incoming_transfer_with_manager(
@@ -2082,7 +2233,7 @@ mod tests {
                     )
                 });
 
-                wait_and_handle_decision(&manager_c, &transfer_id, true);
+                wait_and_handle_decision(&accepting, &transfer_id, true);
 
                 sender.join().unwrap().unwrap();
                 receiver.join().unwrap().unwrap();
@@ -2183,6 +2334,513 @@ mod tests {
         File::create(dir.path().join("test.txt"))?;
         let path2 = safe_destination_path(dir.path(), "test.txt")?;
         assert_eq!(path2.file_name().unwrap().to_str().unwrap(), "test (1).txt");
+        Ok(())
+    }
+
+    /// Loses the connection after `left` chunks and records every chunk sent.
+    struct DroppingStream {
+        inner: Option<MockFileStream>,
+        left: usize,
+        sent: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl DroppingStream {
+        fn inner(&mut self) -> Result<&mut MockFileStream> {
+            self.inner.as_mut().ok_or_else(|| anyhow!("Stream reset"))
+        }
+    }
+
+    impl FileStream for DroppingStream {
+        fn write_message(&mut self, msg: &FileMessage) -> Result<()> {
+            if let FileMessage::Chunk(c) = msg {
+                if self.left == 0 {
+                    self.inner = None;
+                } else {
+                    self.left -= 1;
+                    self.sent.lock().push(c.chunk_index);
+                }
+            }
+            self.inner()?.write_message(msg)
+        }
+        fn read_message(&mut self) -> Result<FileMessage> {
+            self.inner()?.read_message()
+        }
+        fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage> {
+            self.inner()?.read_message_timeout(timeout)
+        }
+    }
+
+    /// Two devices and one 10-chunk file on its way from the first to the second.
+    struct Pair {
+        dirs: [tempfile::TempDir; 2],
+        stores: [Arc<Store>; 2],
+        id: String,
+        content: Vec<u8>,
+    }
+
+    impl Pair {
+        fn new() -> Result<Self> {
+            let dirs = [tempdir()?, tempdir()?];
+            let stores = [
+                Arc::new(Store::init(dirs[0].path())?),
+                Arc::new(Store::init(dirs[1].path())?),
+            ];
+            let content: Vec<u8> = (0..1000u32).map(|i| (i / 7) as u8).collect();
+            let source = dirs[0].path().join("f.bin");
+            std::fs::write(&source, &content)?;
+            let id = Uuid::new_v4().to_string();
+            stores[0].create_transfer(
+                &id,
+                "outgoing",
+                "peer-2",
+                &source.to_string_lossy(),
+                "f.bin",
+                content.len() as u64,
+                100,
+                &blake3::hash(&content).to_hex(),
+            )?;
+            Ok(Self {
+                dirs,
+                stores,
+                id,
+                content,
+            })
+        }
+
+        fn statuses(&self) -> [String; 2] {
+            [0, 1].map(|i| {
+                let record = self.stores[i].get_transfer(&self.id).unwrap();
+                record.map(|t| t.status).unwrap_or_default()
+            })
+        }
+
+        /// Runs the transfer, losing the connection after `chunks`. Returns the chunks
+        /// sent and whether each side reported a failure to its UI.
+        fn run(&self, chunks: usize, from: &str) -> (Vec<u32>, [bool; 2]) {
+            let (tx1, rx1) = flume::unbounded();
+            let (tx2, rx2) = flume::unbounded();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let sender_stream = Box::new(DroppingStream {
+                inner: Some(MockFileStream { tx: tx1, rx: rx2 }),
+                left: chunks,
+                sent: sent.clone(),
+            });
+            let receiver_stream = Box::new(MockFileStream { tx: tx2, rx: rx1 });
+            let (events1, seen1) = flume::unbounded();
+            let (events2, seen2) = flume::unbounded();
+            let manager1 = Arc::new(FileTransferManager::new(self.stores[0].clone(), events1));
+            let manager2 = Arc::new(FileTransferManager::new(self.stores[1].clone(), events2));
+            let (store, id) = (self.stores[0].clone(), self.id.clone());
+            let sender =
+                thread::spawn(move || handle_outgoing_transfer(sender_stream, store, id, manager1));
+            let (store, dir, manager, from) = (
+                self.stores[1].clone(),
+                self.dirs[1].path().to_path_buf(),
+                manager2.clone(),
+                from.to_string(),
+            );
+            let receiver = thread::spawn(move || {
+                handle_incoming_transfer_with_manager(
+                    receiver_stream,
+                    store,
+                    dir,
+                    flume::unbounded().0,
+                    manager,
+                    from,
+                )
+            });
+            while !receiver.is_finished() {
+                if manager2.pending_decisions.lock().contains_key(&self.id) {
+                    manager2.handle_decision(&self.id, true);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = (sender.join().unwrap(), receiver.join().unwrap());
+            let failed = [seen1, seen2].map(|seen| {
+                seen.drain()
+                    .any(|e| matches!(e, ProgressEvent::Failed { .. }))
+            });
+            let sent = sent.lock().clone();
+            (sent, failed)
+        }
+    }
+
+    #[test]
+    fn test_dropped_transfer_resumes_with_only_missing_chunks() -> Result<()> {
+        let pair = Pair::new()?;
+        let (_, failed) = pair.run(5, "peer-1");
+        assert_eq!(pair.statuses(), ["paused", "paused"]);
+        assert_eq!(failed, [true, true]);
+
+        let missing = pair.stores[1].get_incomplete_chunks(&pair.id)?;
+        assert!(!missing.is_empty() && missing.len() < 10);
+        let (sent, failed) = pair.run(usize::MAX, "peer-1");
+        assert_eq!(sent, missing);
+        assert_eq!(failed, [false, false]);
+        assert_eq!(pair.statuses(), ["complete", "complete"]);
+        assert_eq!(
+            std::fs::read(pair.dirs[1].path().join("f.bin"))?,
+            pair.content
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_another_peer_cannot_resume_a_transfer() -> Result<()> {
+        let pair = Pair::new()?;
+        pair.run(5, "peer-1");
+        let part = part_path(pair.dirs[1].path(), &pair.id);
+        let before = std::fs::read(&part)?;
+
+        let (sent, _) = pair.run(usize::MAX, "someone-else");
+        assert!(sent.is_empty());
+        assert_eq!(std::fs::read(&part)?, before);
+        assert_eq!(pair.statuses(), ["failed", "paused"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_restarted_transfer_forgets_chunks_of_the_deleted_part() -> Result<()> {
+        let pair = Pair::new()?;
+        pair.run(5, "peer-1");
+        pair.stores[1].mark_chunk_verified(&pair.id, 7)?;
+        std::fs::remove_file(part_path(pair.dirs[1].path(), &pair.id))?;
+        pair.run(1, "peer-1");
+        pair.run(usize::MAX, "peer-1");
+        assert_eq!(pair.statuses(), ["complete", "complete"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_frame_is_refused() {
+        let read = |mut frame: &[u8]| futures::executor::block_on(read_frame(&mut frame));
+        assert_eq!(read(&[0, 0, 0, 2, 7, 8]).unwrap(), [7, 8]);
+        let err = read(&[0xff, 0xff, 0xff, 0xff, 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// The receiving side of a connection to peer "p", and the peer's end of it.
+    fn serve(
+        manager: &Arc<FileTransferManager>,
+        dir: &Path,
+    ) -> (MockFileStream, thread::JoinHandle<Result<()>>) {
+        let (tx1, rx1) = flume::unbounded();
+        let (tx2, rx2) = flume::unbounded();
+        let stream = Box::new(MockFileStream { tx: tx2, rx: rx1 });
+        let (store, dir, m) = (manager.db.clone(), dir.to_path_buf(), manager.clone());
+        let receiver = thread::spawn(move || {
+            let progress = flume::unbounded().0;
+            handle_incoming_transfer_with_manager(stream, store, dir, progress, m, "p".to_string())
+        });
+        (MockFileStream { tx: tx1, rx: rx2 }, receiver)
+    }
+
+    fn manager(store: &Arc<Store>) -> (Arc<FileTransferManager>, Receiver<ProgressEvent>) {
+        let (events, seen) = flume::unbounded();
+        (
+            Arc::new(FileTransferManager::new(store.clone(), events)),
+            seen,
+        )
+    }
+
+    fn failures(seen: &Receiver<ProgressEvent>) -> Vec<String> {
+        seen.drain()
+            .filter_map(|e| match e {
+                ProgressEvent::Failed { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Plays a peer that sends `req`, then `chunk` once accepted. Returns the reply to the
+    /// last one and the failures reported to the UI.
+    fn send_raw(
+        store: &Arc<Store>,
+        dir: &Path,
+        req: TransferRequest,
+        chunk: Option<ChunkFrame>,
+    ) -> (FileMessage, Vec<String>) {
+        let (manager, seen) = manager(store);
+        let (mut peer, receiver) = serve(&manager, dir);
+        let id = req.transfer_id.clone();
+        peer.write_message(&FileMessage::Request(req)).unwrap();
+        if let Some(chunk) = chunk {
+            wait_and_handle_decision(&manager, &id, true);
+            let accepted = peer.read_message().unwrap();
+            assert!(matches!(accepted, FileMessage::Acceptance(_)));
+            peer.write_message(&FileMessage::Chunk(chunk)).unwrap();
+        }
+        let reply = peer.read_message().unwrap();
+        assert!(receiver.join().unwrap().is_err());
+        (reply, failures(&seen))
+    }
+
+    fn chunk(id: &str, chunk_index: u32, byte_offset: u64, len: usize) -> ChunkFrame {
+        let data = vec![1u8; len];
+        ChunkFrame {
+            transfer_id: id.to_string(),
+            chunk_index,
+            byte_offset,
+            chunk_hash: blake3::hash(&data).to_hex().to_string(),
+            data,
+        }
+    }
+
+    fn request(total_bytes: u64, chunk_size: u32) -> TransferRequest {
+        TransferRequest {
+            transfer_id: Uuid::new_v4().to_string(),
+            file_name: "f".to_string(),
+            total_bytes,
+            chunk_size,
+            file_hash: "hash".to_string(),
+            sender_label: "peer".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_bad_sizes_are_refused() -> Result<()> {
+        assert!(compute_chunk_plan(1000, 0).is_empty());
+        assert!(valid_sizes(0, 262144));
+        let dir = tempdir()?;
+        let store = Arc::new(Store::init(dir.path())?);
+        for (total, chunk_size) in [
+            (1000, 0),
+            (1000, u32::MAX),
+            (1 << 40, 1),
+            (u64::MAX, 262144),
+        ] {
+            let req = request(total, chunk_size);
+            let id = req.transfer_id.clone();
+            let (reply, _) = send_raw(&store, dir.path(), req, None);
+            assert!(matches!(reply, FileMessage::Error(_)));
+            assert!(store.get_transfer(&id)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_out_of_range_chunks_are_refused() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Arc::new(Store::init(dir.path())?);
+        // A 250-byte file in chunks of 100: (index, offset, length)
+        for (chunk_index, byte_offset, len) in [
+            (0, 1 << 40, 100),
+            (3, 300, 100),
+            (u32::MAX, 0, 100),
+            (0, 0, 101),
+            (2, 200, 100),
+            (1, 0, 100),
+        ] {
+            let req = request(250, 100);
+            let id = req.transfer_id.clone();
+            let bad = chunk(&id, chunk_index, byte_offset, len);
+            let (reply, failures) = send_raw(&store, dir.path(), req, Some(bad));
+            assert_eq!(failures, ["Chunk out of range"]);
+            assert!(matches!(reply, FileMessage::Error(_)));
+            assert_eq!(store.get_transfer(&id)?.unwrap().status, "failed");
+            assert!(!part_path(dir.path(), &id).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_deleting_a_paused_transfer_removes_its_part_file() -> Result<()> {
+        let pair = Pair::new()?;
+        pair.run(5, "peer-1");
+        let part = part_path(pair.dirs[1].path(), &pair.id);
+        assert!(part.exists());
+        pair.stores[1].delete_transfer(&pair.id)?;
+        assert!(!part.exists());
+        Ok(())
+    }
+
+    /// Starts receiving a 250-byte file and gets the first chunk of 100 bytes.
+    fn half_received(
+        manager: &Arc<FileTransferManager>,
+        dir: &Path,
+    ) -> (MockFileStream, thread::JoinHandle<Result<()>>, String) {
+        let (mut peer, receiver) = serve(manager, dir);
+        let req = request(250, 100);
+        let id = req.transfer_id.clone();
+        peer.write_message(&FileMessage::Request(req)).unwrap();
+        wait_and_handle_decision(manager, &id, true);
+        peer.read_message().unwrap();
+        peer.write_message(&FileMessage::Chunk(chunk(&id, 0, 0, 100)))
+            .unwrap();
+        assert!(matches!(peer.read_message(), Ok(FileMessage::Ack(_))));
+        (peer, receiver, id)
+    }
+
+    #[test]
+    fn test_failed_transfer_leaves_no_part_file() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Arc::new(Store::init(dir.path())?);
+        let (manager, seen) = manager(&store);
+
+        // A local error, here in the database, in the middle of the transfer.
+        let (mut peer, receiver, id) = half_received(&manager, dir.path());
+        assert!(part_path(dir.path(), &id).exists());
+        store
+            .state_conn
+            .lock()
+            .execute("ALTER TABLE file_chunks RENAME TO broken", [])?;
+        peer.write_message(&FileMessage::Chunk(chunk(&id, 1, 100, 100)))?;
+        assert!(receiver.join().unwrap().is_err());
+        assert_eq!(store.get_transfer(&id)?.unwrap().status, "failed");
+        assert!(!part_path(dir.path(), &id).exists());
+        assert_eq!(failures(&seen).len(), 1);
+        store
+            .state_conn
+            .lock()
+            .execute("ALTER TABLE broken RENAME TO file_chunks", [])?;
+
+        // An error reported by the sender.
+        let (mut peer, receiver, id) = half_received(&manager, dir.path());
+        peer.write_message(&FileMessage::Error(TransferError {
+            transfer_id: id.clone(),
+            reason: "gone".to_string(),
+        }))?;
+        assert!(receiver.join().unwrap().is_err());
+        assert!(!part_path(dir.path(), &id).exists());
+        assert_eq!(failures(&seen), ["Remote error: gone"]);
+
+        // What older versions left behind.
+        std::fs::write(part_path(dir.path(), &id), "old data")?;
+        store.clear_finished_transfers()?;
+        assert!(!part_path(dir.path(), &id).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_stopped_transfer_is_reported_once_and_stays_resumable() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Arc::new(Store::init(dir.path())?);
+        let (manager, seen) = manager(&store);
+        let stop = |stop: &dyn Fn(&mut MockFileStream, &str)| {
+            let (mut peer, receiver, id) = half_received(&manager, dir.path());
+            stop(&mut peer, &id);
+            // The receiver looks for a cancellation between two messages.
+            let _ = peer.write_message(&FileMessage::Chunk(chunk(&id, 1, 100, 100)));
+            let _ = receiver.join().unwrap();
+            assert_eq!(store.get_transfer(&id).unwrap().unwrap().status, "paused");
+            assert!(part_path(dir.path(), &id).exists());
+            failures(&seen)
+        };
+        assert_eq!(
+            stop(&|_, _| manager.cancel_all_transfers_for_peer("p")),
+            ["Peer disconnected"]
+        );
+        assert_eq!(
+            stop(&|peer, id| {
+                let transfer_id = id.to_string();
+                peer.write_message(&FileMessage::Cancel { transfer_id })
+                    .unwrap();
+            }),
+            ["Cancelled by the other device"]
+        );
+        // The user who cancels already knows.
+        assert!(stop(&|_, id| manager.cancel_transfer(id)).is_empty());
+
+        // A disconnect while the user is being asked.
+        let (mut peer, receiver) = serve(&manager, dir.path());
+        let req = request(250, 100);
+        let id = req.transfer_id.clone();
+        peer.write_message(&FileMessage::Request(req))?;
+        while !manager.pending_decisions.lock().contains_key(&id) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        manager.cancel_all_transfers_for_peer("p");
+        assert!(receiver.join().unwrap().is_err());
+        assert_eq!(failures(&seen), ["Peer disconnected"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_second_run_does_not_disturb_the_first() -> Result<()> {
+        let pair = Pair::new()?;
+        let (sender_manager, sender_seen) = manager(&pair.stores[0]);
+        let (tx1, rx1) = flume::unbounded();
+        let (tx2, rx2) = flume::unbounded();
+        let run = |stream| {
+            let (store, id) = (pair.stores[0].clone(), pair.id.clone());
+            let manager = sender_manager.clone();
+            thread::spawn(move || handle_outgoing_transfer(Box::new(stream), store, id, manager))
+        };
+        let first = run(MockFileStream { tx: tx1, rx: rx2 });
+        let request = rx1.recv()?;
+        // A double click on "Resume".
+        let (tx, _rx) = flume::unbounded();
+        let second = run(MockFileStream {
+            tx,
+            rx: flume::unbounded().1,
+        });
+        assert!(second.join().unwrap().is_err());
+        assert_eq!(pair.statuses()[0], "awaiting_acceptance");
+        assert!(failures(&sender_seen).is_empty());
+
+        // The receiver is asked twice too: the first question stays open.
+        let dir = pair.dirs[1].path();
+        let (manager, seen) = manager(&pair.stores[1]);
+        let (mut peer, receiver) = serve(&manager, dir);
+        peer.write_message(&request)?;
+        while !manager.pending_decisions.lock().contains_key(&pair.id) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (mut peer2, receiver2) = serve(&manager, dir);
+        peer2.write_message(&request)?;
+        assert!(matches!(peer2.read_message()?, FileMessage::Error(_)));
+        assert!(receiver2.join().unwrap().is_err());
+        assert_eq!(pair.statuses()[1], "pending");
+        assert!(failures(&seen).is_empty());
+
+        // The first run goes on to the end.
+        manager.handle_decision(&pair.id, true);
+        while !receiver.is_finished() {
+            while let Ok(message) = peer.rx.try_recv() {
+                let _ = tx2.send(message);
+            }
+            while let Ok(message) = rx1.try_recv() {
+                let _ = peer.write_message(&message);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        receiver.join().unwrap()?;
+        for message in peer.rx.drain() {
+            let _ = tx2.send(message);
+        }
+        first.join().unwrap()?;
+        assert_eq!(pair.statuses(), ["complete", "complete"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_resume_waits_for_the_lost_run_to_end() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Arc::new(Store::init(dir.path())?);
+        let (manager, _seen) = manager(&store);
+        let (peer, receiver, id) = half_received(&manager, dir.path());
+        let mut req = request(250, 100);
+        req.transfer_id = id.clone();
+        let (mut peer2, receiver2) = serve(&manager, dir.path());
+        peer2.write_message(&FileMessage::Request(req))?;
+        thread::sleep(Duration::from_millis(200));
+        assert!(!manager.pending_decisions.lock().contains_key(&id));
+
+        // The first receiver notices that its connection is gone.
+        drop(peer);
+        assert!(receiver.join().unwrap().is_err());
+        wait_and_handle_decision(&manager, &id, true);
+        match peer2.read_message()? {
+            FileMessage::Acceptance(a) => assert_eq!(a.missing_chunks, Some(vec![1, 2])),
+            other => panic!("expected an acceptance, got {:?}", other),
+        }
+        assert_eq!(
+            manager.cancel_tokens.lock().keys().collect::<Vec<_>>(),
+            [&id]
+        );
+        drop(peer2);
+        assert!(receiver2.join().unwrap().is_err());
+        assert_eq!(*manager.active_transfers.lock(), 0);
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Folder
@@ -301,6 +302,7 @@ fun TransferItem(transfer: FileTransferInfo) {
                                 TransferStatus.COMPLETE -> Icons.Default.CheckCircle
                                 TransferStatus.ERROR -> Icons.Default.Error
                                 TransferStatus.REJECTED -> Icons.Default.Error
+                                TransferStatus.PAUSED -> Icons.Default.Pause
                             },
                             contentDescription = null,
                             tint = iconTintColor,
@@ -377,7 +379,7 @@ fun TransferItem(transfer: FileTransferInfo) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (transfer.speedMbps != null) "%.1f Mbps".format(transfer.speedMbps) else "",
+                                text = if (transfer.status == TransferStatus.PAUSED) { if (transfer.incoming) "Paused. Resume it from the sending device" else "Paused" } else if (transfer.speedMbps != null) "%.1f Mbps".format(transfer.speedMbps) else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.tertiary
                             )
@@ -418,11 +420,10 @@ fun TransferItem(transfer: FileTransferInfo) {
                                         onClick = {
                                             showMenu = false
                                             uniffi.cdus_ffi.cancelFileTransfer(transfer.transferId)
-                                            FileTransferManager.markError(transfer.transferId, "Cancelled")
                                         }
                                     )
                                 }
-                                TransferStatus.COMPLETE, TransferStatus.ERROR, TransferStatus.REJECTED -> {
+                                TransferStatus.COMPLETE, TransferStatus.ERROR, TransferStatus.REJECTED, TransferStatus.PAUSED -> {
                                     if (transfer.status == TransferStatus.COMPLETE) {
                                         DropdownMenuItem(
                                             text = { Text("Open File") },
@@ -439,9 +440,10 @@ fun TransferItem(transfer: FileTransferInfo) {
                                             }
                                         )
                                     }
-                                    if (transfer.status == TransferStatus.ERROR) {
+                                    // Only the sending device can resume a transfer.
+                                    if (!transfer.incoming && (transfer.status == TransferStatus.ERROR || transfer.status == TransferStatus.PAUSED)) {
                                         DropdownMenuItem(
-                                            text = { Text("Retry") },
+                                            text = { Text(if (transfer.status == TransferStatus.PAUSED) "Resume" else "Retry") },
                                             onClick = {
                                                 showMenu = false
                                                 scope.launch {
@@ -452,13 +454,6 @@ fun TransferItem(transfer: FileTransferInfo) {
                                                             Logger.e("Failed to resume transfer: ${e.message}")
                                                         }
                                                     }
-                                                    FileTransferManager.updateTransfer(
-                                                        transfer.copy(
-                                                            status = TransferStatus.DOWNLOADING,
-                                                            progress = 0f,
-                                                            error = null
-                                                        )
-                                                    )
                                                 }
                                             }
                                         )
@@ -470,13 +465,16 @@ fun TransferItem(transfer: FileTransferInfo) {
                                             FileTransferManager.removeTransfer(transfer.transferId)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Delete Permanently", color = MaterialTheme.colorScheme.error) },
-                                        onClick = {
-                                            showMenu = false
-                                            FileTransferManager.deleteTransferPermanently(context, transfer.transferId)
-                                        }
-                                    )
+                                    // Any other file is not in Downloads; deleting by name could hit another one.
+                                    if (transfer.incoming && transfer.status == TransferStatus.COMPLETE) {
+                                        DropdownMenuItem(
+                                            text = { Text("Delete Permanently", color = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                showMenu = false
+                                                FileTransferManager.deleteTransferPermanently(context, transfer.transferId)
+                                            }
+                                        )
+                                    }
                                 }
                                 else -> {}
                             }
