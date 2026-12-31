@@ -5,7 +5,6 @@ mod tests {
     use crate::pairing::{ActivePairingState, PairingManager, SyncManager};
     use crate::relay::RelayManager;
     use crate::store::Store;
-    use crate::turn_manager::TurnManager;
     use crate::{daemon_loop, EVENT_BUS};
     use cdus_common::{IpcMessage, SyncMessage, TransportType};
     use parking_lot::Mutex;
@@ -34,9 +33,6 @@ mod tests {
         let sm1 = Arc::new(SyncManager::new());
         let sm2 = Arc::new(SyncManager::new());
 
-        let tm1 = Arc::new(TurnManager::new().unwrap());
-        let tm2 = Arc::new(TurnManager::new().unwrap());
-
         let (id1, priv1) = store1.get_or_create_identity(dir1.path()).unwrap();
         let (id2, priv2) = store2.get_or_create_identity(dir2.path()).unwrap();
 
@@ -61,7 +57,6 @@ mod tests {
             Arc::clone(&ap1),
             Arc::clone(&sm1),
             Arc::new(relay1),
-            tm1,
             lm1,
         );
         let ftm2 = Arc::new(FileTransferManager::new(
@@ -80,7 +75,6 @@ mod tests {
             Arc::clone(&ap2),
             Arc::clone(&sm2),
             Arc::new(relay2),
-            tm2,
             lm2,
         );
 
@@ -194,7 +188,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let peer_map = Arc::new(Mutex::new(HashMap::new()));
 
         let (p_tx, _p_rx) = flume::unbounded();
@@ -217,7 +210,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -337,9 +329,6 @@ mod tests {
         let (id1, priv1) = store1.get_or_create_identity(dir1.path()).unwrap();
         let (id2, priv2) = store2.get_or_create_identity(dir2.path()).unwrap();
 
-        let tm1 = Arc::new(TurnManager::new().unwrap());
-        let tm2 = Arc::new(TurnManager::new().unwrap());
-
         let (relay1, _) =
             RelayManager::new(id1.clone(), "http://localhost".to_string(), tx1.clone());
         let (relay2, _) =
@@ -361,7 +350,6 @@ mod tests {
             Arc::clone(&ap1),
             Arc::clone(&sm1),
             Arc::new(relay1),
-            tm1,
             lm1,
         ));
         let ftm2 = Arc::new(FileTransferManager::new(
@@ -380,7 +368,6 @@ mod tests {
             Arc::clone(&ap2),
             Arc::clone(&sm2),
             Arc::new(relay2),
-            tm2,
             lm2,
         ));
 
@@ -429,7 +416,6 @@ mod tests {
         let (id, priv_key) = store.get_or_create_identity(dir.path()).unwrap();
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (relay, _) = RelayManager::new(id.clone(), "http://localhost".to_string(), tx.clone());
         let ftm = Arc::new(FileTransferManager::new(
             Arc::clone(&store),
@@ -447,7 +433,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
 
@@ -475,7 +460,6 @@ mod tests {
         let (id, priv_key) = store.get_or_create_identity(dir.path()).unwrap();
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (relay, _) = RelayManager::new(id.clone(), "http://localhost".to_string(), tx.clone());
         let ftm = Arc::new(FileTransferManager::new(
             Arc::clone(&store),
@@ -493,7 +477,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         );
 
@@ -535,9 +518,6 @@ mod tests {
         let (id1, priv1) = store1.get_or_create_identity(dir1.path()).unwrap();
         let (id2, priv2) = store2.get_or_create_identity(dir2.path()).unwrap();
 
-        let tm1 = Arc::new(TurnManager::new().unwrap());
-        let tm2 = Arc::new(TurnManager::new().unwrap());
-
         let (relay1, relay_rx1) =
             RelayManager::new(id1.clone(), "http://localhost".to_string(), tx1.clone());
         let (relay2, relay_rx2) =
@@ -562,7 +542,6 @@ mod tests {
             Arc::clone(&ap1),
             Arc::clone(&sm1),
             Arc::clone(&relay1),
-            tm1,
             lm1,
         ));
 
@@ -582,7 +561,6 @@ mod tests {
             Arc::clone(&ap2),
             Arc::clone(&sm2),
             Arc::clone(&relay2),
-            tm2,
             lm2,
         ));
 
@@ -674,7 +652,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (relay, _) = RelayManager::new(
             "local".to_string(),
             "http://localhost".to_string(),
@@ -696,7 +673,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -767,9 +743,6 @@ mod tests {
         let sm1 = Arc::new(SyncManager::new());
         let sm2 = Arc::new(SyncManager::new());
 
-        let tm1 = Arc::new(TurnManager::new().unwrap());
-        let tm2 = Arc::new(TurnManager::new().unwrap());
-
         let (id1, priv1) = store1.get_or_create_identity(dir1.path()).unwrap();
         let (id2, priv2) = store2.get_or_create_identity(dir2.path()).unwrap();
 
@@ -815,7 +788,6 @@ mod tests {
             Arc::clone(&ap1),
             Arc::clone(&sm1),
             Arc::new(relay1),
-            tm1,
             lm1,
         ));
         let pm2 = Arc::new(PairingManager::new(
@@ -827,7 +799,6 @@ mod tests {
             Arc::clone(&ap2),
             Arc::clone(&sm2),
             Arc::new(relay2),
-            tm2,
             lm2,
         ));
 
@@ -997,7 +968,6 @@ mod tests {
         let (tx, rx) = flume::unbounded();
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (node_id, priv_key) = store.get_or_create_identity(dir.path()).unwrap();
 
         let ftm = Arc::new(FileTransferManager::new(
@@ -1023,7 +993,6 @@ mod tests {
                 )
                 .0,
             ),
-            tm,
             lm,
         );
 
@@ -1094,7 +1063,6 @@ mod tests {
                 )
                 .0,
             ),
-            Arc::new(TurnManager::new().unwrap()),
             lm1,
         ));
 
@@ -1121,7 +1089,6 @@ mod tests {
                 )
                 .0,
             ),
-            Arc::new(TurnManager::new().unwrap()),
             lm2,
         ));
 
@@ -1178,7 +1145,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let peer_map = Arc::new(Mutex::new(HashMap::new()));
 
         let (p_tx, _p_rx) = flume::unbounded();
@@ -1201,7 +1167,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -1263,7 +1228,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let peer_map = Arc::new(Mutex::new(HashMap::new()));
 
         let (p_tx, _p_rx) = flume::unbounded();
@@ -1286,7 +1250,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -1408,7 +1371,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let peer_map = Arc::new(Mutex::new(HashMap::new()));
 
         let (p_tx, _p_rx) = flume::unbounded();
@@ -1431,7 +1393,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -1537,7 +1498,6 @@ mod tests {
         let dd = Arc::new(Mutex::new(Vec::new()));
         let ap = Arc::new(Mutex::new(None::<ActivePairingState>));
         let sm = Arc::new(SyncManager::new());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let peer_map = Arc::new(Mutex::new(HashMap::new()));
 
         let (p_tx, _p_rx) = flume::unbounded();
@@ -1560,7 +1520,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
         let lpt = Arc::new(AtomicU64::new(0));
@@ -1683,7 +1642,6 @@ mod tests {
         let id = "local-node-1".to_string();
 
         let (relay, _) = RelayManager::new(id.clone(), "http://localhost".to_string(), tx.clone());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (p_tx, _p_rx) = flume::unbounded();
         let ftm = Arc::new(FileTransferManager::new(Arc::clone(&store), p_tx));
         let lm = Arc::new(
@@ -1699,7 +1657,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
 
@@ -1776,7 +1733,6 @@ mod tests {
 
         let (relay, _) =
             RelayManager::new(local_id.clone(), "http://localhost".to_string(), tx.clone());
-        let tm = Arc::new(TurnManager::new().unwrap());
         let (p_tx, _p_rx) = flume::unbounded();
         let ftm = Arc::new(FileTransferManager::new(Arc::clone(&store), p_tx));
         let lm = Arc::new(
@@ -1792,7 +1748,6 @@ mod tests {
             Arc::clone(&ap),
             Arc::clone(&sm),
             Arc::new(relay),
-            tm,
             lm.clone(),
         ));
 

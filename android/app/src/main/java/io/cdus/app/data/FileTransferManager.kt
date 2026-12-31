@@ -6,7 +6,7 @@ import android.content.Context
 import io.cdus.app.utils.FileUtils
 
 enum class TransferStatus {
-    INCOMING, OUTGOING, DOWNLOADING, COMPLETE, ERROR, REJECTED, HASHING
+    INCOMING, OUTGOING, DOWNLOADING, COMPLETE, ERROR, REJECTED, HASHING, PAUSED
 }
 
 data class FileTransferInfo(
@@ -19,7 +19,8 @@ data class FileTransferInfo(
     val error: String? = null,
     val speedMbps: Float? = null,
     val totalBytes: Long = 0L,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val incoming: Boolean = false
 )
 
 object FileTransferManager {
@@ -52,10 +53,12 @@ object FileTransferManager {
         }
     }
 
-    fun markError(transferId: String, error: String) {
+    /** [paused]: the transfer can be resumed. */
+    fun markError(transferId: String, error: String, paused: Boolean = false) {
         val current = transfers[transferId]
         if (current != null) {
-            transfers[transferId] = current.copy(status = TransferStatus.ERROR, error = error)
+            val status = if (paused) TransferStatus.PAUSED else TransferStatus.ERROR
+            transfers[transferId] = current.copy(status = status, error = error)
         }
     }
 
@@ -105,18 +108,23 @@ object FileTransferManager {
         try {
             val history = uniffi.cdus_ffi.getFileTransferHistory(50u)
             history.forEach { record ->
+                // Still running, or waiting for an answer: what is shown is newer.
+                val unfinished = record.status in listOf("in_progress", "awaiting_acceptance", "pending")
+                if (unfinished && transfers.containsKey(record.transferId)) return@forEach
+
                 val status = when (record.status) {
                     "complete" -> TransferStatus.COMPLETE
                     "failed" -> TransferStatus.ERROR
                     "declined" -> TransferStatus.REJECTED
-                    "in_progress", "paused", "awaiting_acceptance", "pending" -> {
+                    "paused" -> TransferStatus.PAUSED
+                    "in_progress", "awaiting_acceptance", "pending" -> {
                         // Dangling or interrupted transfers loaded from history are marked as failed
                         TransferStatus.ERROR
                     }
                     else -> TransferStatus.ERROR
                 }
 
-                val errorMsg = if (record.status in listOf("in_progress", "paused", "awaiting_acceptance", "pending") && record.errorMessage.isNullOrBlank()) {
+                val errorMsg = if (unfinished && record.errorMessage.isNullOrBlank()) {
                     "Transfer interrupted or timed out"
                 } else {
                     record.errorMessage
@@ -130,7 +138,8 @@ object FileTransferManager {
                     nodeId = record.peerNodeId,
                     error = errorMsg,
                     totalBytes = record.totalBytes.toLong(),
-                    timestamp = record.createdAt.toLong()
+                    timestamp = record.createdAt.toLong(),
+                    incoming = record.direction == "incoming"
                 )
                 transfers[record.transferId] = info
             }

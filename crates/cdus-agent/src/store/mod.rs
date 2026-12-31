@@ -1,3 +1,4 @@
+use crate::{next_timestamp, MAX_TIMESTAMP};
 use cdus_common::{ClipboardEvent, NoteRecord, SettingRecord};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Result};
@@ -179,6 +180,15 @@ impl Store {
             [],
         )?;
 
+        // Deleted notes, so a device that was offline cannot bring them back
+        state_conn.execute(
+            "CREATE TABLE IF NOT EXISTS deleted_notes (
+                doc_id TEXT PRIMARY KEY,
+                deleted_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
+
         // Migration: Add network info to paired_devices if it doesn't exist
         let has_network_info: bool = state_conn
             .query_row(
@@ -258,18 +268,7 @@ impl Store {
         )?;
 
         // Cleanup any stale/dangling transfers from prior crashed or killed sessions
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        let _ = state_conn.execute(
-            "UPDATE file_transfers
-             SET status = 'failed',
-                 error_message = COALESCE(error_message, 'Transfer interrupted or timed out'),
-                 updated_at = ?1
-             WHERE status IN ('pending', 'awaiting_acceptance', 'in_progress', 'paused')",
-            [now_ms],
-        );
+        let _ = Self::stop_dead_transfers(&state_conn, i64::MAX);
 
         state_conn.execute(
             "CREATE TABLE IF NOT EXISTS audit_logs (
@@ -435,6 +434,30 @@ impl Store {
 
     // --- File Transfer Methods ---
 
+    /// Ends transfers last active before `cutoff_ms`: paused if some data arrived, so
+    /// they can be resumed, otherwise failed.
+    fn stop_dead_transfers(conn: &Connection, cutoff_ms: i64) -> Result<()> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        conn.execute(
+            "UPDATE file_transfers SET status = 'paused', updated_at = ?1
+             WHERE updated_at < ?2 AND bytes_confirmed > 0
+               AND status IN ('pending', 'awaiting_acceptance', 'in_progress')",
+            [now_ms, cutoff_ms],
+        )?;
+        conn.execute(
+            "UPDATE file_transfers
+             SET status = 'failed',
+                 error_message = COALESCE(error_message, 'Transfer interrupted or timed out'),
+                 updated_at = ?1
+             WHERE updated_at < ?2 AND status IN ('pending', 'awaiting_acceptance', 'in_progress')",
+            [now_ms, cutoff_ms],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_transfer(
         &self,
@@ -513,6 +536,9 @@ impl Store {
     }
 
     pub fn delete_transfer(&self, transfer_id: &str) -> Result<()> {
+        if let Some(transfer) = self.get_transfer(transfer_id)? {
+            crate::file_transfer::remove_part_file(&transfer);
+        }
         let conn = self.state_conn.lock();
         let chunks_deleted = conn.execute(
             "DELETE FROM file_chunks WHERE transfer_id = ?1",
@@ -777,6 +803,20 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets the received data of a transfer that starts over.
+    pub fn reset_transfer_progress(&self, transfer_id: &str) -> Result<()> {
+        let conn = self.state_conn.lock();
+        conn.execute(
+            "UPDATE file_chunks SET verified = 0 WHERE transfer_id = ?1",
+            [transfer_id],
+        )?;
+        conn.execute(
+            "UPDATE file_transfers SET bytes_confirmed = 0 WHERE transfer_id = ?1",
+            [transfer_id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_chunk_verified(&self, transfer_id: &str, index: u32) -> Result<()> {
         let conn = self.state_conn.lock();
         conn.execute(
@@ -804,7 +844,7 @@ impl Store {
         let query = "SELECT transfer_id, direction, peer_node_id, file_path, file_name,
                             total_bytes, bytes_confirmed, chunk_size, file_hash, status,
                             error_message, created_at, updated_at
-                     FROM file_transfers WHERE peer_node_id = ?1 AND status IN ('pending', 'in_progress', 'paused')";
+                     FROM file_transfers WHERE peer_node_id = ?1 AND status IN ('pending', 'in_progress')";
         let mut stmt = conn.prepare(query)?;
         let rows = stmt.query_map([peer_node_id], |row| {
             Ok(TransferRecord {
@@ -911,20 +951,12 @@ impl Store {
     pub fn get_transfer_history(&self, limit: u32) -> Result<Vec<TransferRecord>> {
         let conn = self.state_conn.lock();
 
-        // Mark stale in-progress/pending/paused transfers (older than 2 minutes) as failed
+        // Stop in-progress/pending transfers without activity for 2 minutes
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        let stale_cutoff_ms = now_ms - (120 * 1000);
-        let _ = conn.execute(
-            "UPDATE file_transfers
-             SET status = 'failed',
-                 error_message = COALESCE(error_message, 'Transfer timed out or peer disconnected'),
-                 updated_at = ?1
-             WHERE updated_at < ?2 AND status IN ('pending', 'awaiting_acceptance', 'in_progress', 'paused')",
-            rusqlite::params![now_ms, stale_cutoff_ms],
-        );
+        let _ = Self::stop_dead_transfers(&conn, now_ms - (120 * 1000));
 
         let mut stmt = conn.prepare(
             "SELECT transfer_id, direction, peer_node_id, file_path, file_name,
@@ -959,6 +991,9 @@ impl Store {
     }
 
     pub fn clear_finished_transfers(&self) -> Result<()> {
+        for transfer in self.get_transfers_older_than(i64::MAX, &["failed", "declined"])? {
+            crate::file_transfer::remove_part_file(&transfer);
+        }
         let conn = self.state_conn.lock();
         conn.execute(
             "DELETE FROM file_chunks WHERE transfer_id IN (SELECT transfer_id FROM file_transfers WHERE status IN ('complete', 'failed', 'declined'))",
@@ -1017,16 +1052,22 @@ impl Store {
             let current_str = String::from_utf8_lossy(payload);
             let current_trimmed = current_str.trim();
 
-            let mut stmt = conn.prepare("SELECT id, payload FROM events")?;
+            let mut stmt = conn.prepare("SELECT id, payload, local_only FROM events")?;
             let event_rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })?;
 
             let mut ids_to_delete = Vec::new();
-            for (id, db_payload) in event_rows.flatten() {
+            let mut local_only = false;
+            for (id, db_payload, row_local_only) in event_rows.flatten() {
                 let db_str = String::from_utf8_lossy(&db_payload);
                 if db_str.trim() == current_trimmed {
                     ids_to_delete.push(id);
+                    local_only |= row_local_only;
                 }
             }
 
@@ -1053,8 +1094,8 @@ impl Store {
             let hash = hasher.finalize().to_hex().to_string();
 
             conn.execute(
-                "INSERT INTO events (payload, source, hash) VALUES (?1, ?2, ?3)",
-                (payload, source, &hash),
+                "INSERT INTO events (payload, source, hash, local_only) VALUES (?1, ?2, ?3, ?4)",
+                (payload, source, &hash, local_only),
             )?;
 
             info!("Appended event from {} with hash: {}", source, hash);
@@ -1098,14 +1139,10 @@ impl Store {
 
     pub fn prune_events(&self) -> Result<()> {
         let limit = self
-            .get_state("clipboard_limit")
-            .unwrap_or(None)
-            .and_then(|s| s.parse::<i64>().ok())
+            .setting_or_state("clipboard_limit", |n: &i64| *n > 0)
             .unwrap_or(50);
         let days = self
-            .get_state("clipboard_expiry_days")
-            .unwrap_or(None)
-            .and_then(|s| s.parse::<i32>().ok())
+            .setting_or_state("clipboard_expiry_days", |n: &i32| *n > 0)
             .unwrap_or(7);
 
         let conn = self.events_conn.lock();
@@ -1245,6 +1282,11 @@ impl Store {
     }
 
     pub fn is_content_local_only(&self, content: &str) -> Result<bool> {
+        Ok(self.local_only_flag(content)? == Some(true))
+    }
+
+    /// Whether this item of the history is local-only. None if it is not there.
+    pub fn local_only_flag(&self, content: &str) -> Result<Option<bool>> {
         let conn = self.events_conn.lock();
         let mut stmt = conn.prepare("SELECT local_only, payload FROM events")?;
         let rows = stmt.query_map([], |row| {
@@ -1252,13 +1294,14 @@ impl Store {
         })?;
 
         let trimmed_target = content.trim();
+        let mut flag = None;
         for (local_only, db_payload) in rows.flatten() {
             let db_str = String::from_utf8_lossy(&db_payload);
-            if db_str.trim() == trimmed_target && local_only {
-                return Ok(true);
+            if db_str.trim() == trimmed_target {
+                flag = Some(flag == Some(true) || local_only);
             }
         }
-        Ok(false)
+        Ok(flag)
     }
 
     pub fn is_current_local_only(&self) -> Result<bool> {
@@ -1295,25 +1338,41 @@ impl Store {
     /// Returns Ok(false) if the incoming timestamp is older or equal to the existing setting's updated_at.
     pub fn set_setting(&self, key: &str, value: &str, timestamp: u64) -> Result<bool> {
         let conn = self.state_conn.lock();
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT updated_at FROM settings WHERE key = ?",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if let Some(existing_ts) = existing {
-            if timestamp <= existing_ts as u64 {
-                return Ok(false);
-            }
+        let last = Self::setting_timestamp(&conn, key)?;
+        if timestamp >= MAX_TIMESTAMP
+            || last.is_some_and(|last| timestamp <= last && last < MAX_TIMESTAMP)
+        {
+            return Ok(false);
         }
+        Self::write_setting(&conn, key, value, timestamp)?;
+        Ok(true)
+    }
 
+    /// Stores what the user chose on this device. Returns its timestamp, which is newer than
+    /// that of the value before, whatever clock that came from.
+    pub fn set_local_setting(&self, key: &str, value: &str) -> Result<u64> {
+        let conn = self.state_conn.lock();
+        let last = Self::setting_timestamp(&conn, key)?;
+        let timestamp = next_timestamp(last.unwrap_or(0));
+        Self::write_setting(&conn, key, value, timestamp)?;
+        Ok(timestamp)
+    }
+
+    fn setting_timestamp(conn: &Connection, key: &str) -> Result<Option<u64>> {
+        conn.query_row(
+            "SELECT updated_at FROM settings WHERE key = ?",
+            [key],
+            |row| Ok(row.get::<_, i64>(0)? as u64),
+        )
+        .optional()
+    }
+
+    fn write_setting(conn: &Connection, key: &str, value: &str, timestamp: u64) -> Result<()> {
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
             (key, value, timestamp as i64),
         )?;
-        Ok(true)
+        Ok(())
     }
 
     /// Retrieves a setting value and its timestamp.
@@ -1334,6 +1393,25 @@ impl Store {
             },
         )
         .optional()
+    }
+
+    /// Reads a setting, or the state table where older versions kept it. Invalid values are skipped.
+    fn setting_or_state<T: std::str::FromStr>(
+        &self,
+        key: &str,
+        valid: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        let parse = |value: String| value.parse().ok().filter(&valid);
+        let setting = self.get_setting(key).ok().flatten();
+        setting
+            .and_then(|s| parse(s.value))
+            .or_else(|| self.get_state(key).ok().flatten().and_then(parse))
+    }
+
+    /// Whether the user allows clipboard sync. On unless turned off.
+    pub fn sync_enabled(&self) -> bool {
+        self.setting_or_state("sync_enabled", |_| true)
+            .unwrap_or(true)
     }
 
     /// Retrieves all synchronized settings with their timestamps.
@@ -1360,6 +1438,7 @@ impl Store {
     }
 
     /// Saves or updates a note record along with its binary Automerge state.
+    /// Fails if the note was deleted: a deleted note stays deleted.
     pub fn save_note(
         &self,
         doc_id: &str,
@@ -1370,6 +1449,14 @@ impl Store {
         updated_at: u64,
     ) -> Result<()> {
         let conn = self.state_conn.lock();
+        if Self::is_deleted_note(&conn, doc_id)? {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Note {} was deleted", doc_id),
+                ),
+            )));
+        }
         conn.execute(
             "INSERT INTO notes (doc_id, title, content, automerge_data, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1445,11 +1532,36 @@ impl Store {
         Ok(list)
     }
 
-    /// Deletes a note by doc_id.
+    /// Deletes a note by doc_id and records that, so that no peer can bring it back.
     pub fn delete_note(&self, doc_id: &str) -> Result<()> {
+        let mut conn = self.state_conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_notes (doc_id, deleted_at)
+             VALUES (?, CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+            [doc_id],
+        )?;
+        tx.execute("DELETE FROM notes WHERE doc_id = ?", [doc_id])?;
+        tx.commit()
+    }
+
+    pub fn get_deleted_notes(&self) -> Result<Vec<String>> {
         let conn = self.state_conn.lock();
-        conn.execute("DELETE FROM notes WHERE doc_id = ?", [doc_id])?;
-        Ok(())
+        let mut stmt = conn.prepare("SELECT doc_id FROM deleted_notes")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        ids.collect()
+    }
+
+    pub fn is_note_deleted(&self, doc_id: &str) -> Result<bool> {
+        Self::is_deleted_note(&self.state_conn.lock(), doc_id)
+    }
+
+    fn is_deleted_note(conn: &Connection, doc_id: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM deleted_notes WHERE doc_id = ?)",
+            [doc_id],
+            |row| row.get(0),
+        )
     }
 
     pub fn get_or_create_identity(
@@ -1786,10 +1898,30 @@ impl Store {
     }
 
     pub fn get_audit_logs(&self, limit: u32) -> Result<Vec<cdus_common::AuditLogRecord>> {
+        self.query_audit_logs("", limit)
+    }
+
+    /// The last 100 audit logs as text, to send with feedback. Older versions wrote clipboard
+    /// text and note titles into the types left out.
+    pub fn feedback_logs(&self) -> Result<String> {
+        let logs = self.query_audit_logs("WHERE event_type NOT IN ('sync', 'notes')", 100)?;
+        let lines: Vec<_> = logs
+            .into_iter()
+            .map(|l| format!("[{}] {}: {}", l.timestamp, l.event_type, l.content))
+            .collect();
+        Ok(lines.join("\n"))
+    }
+
+    fn query_audit_logs(
+        &self,
+        filter: &str,
+        limit: u32,
+    ) -> Result<Vec<cdus_common::AuditLogRecord>> {
         let conn = self.state_conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, event_type, content, timestamp FROM audit_logs ORDER BY timestamp DESC, id DESC LIMIT ?"
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, event_type, content, timestamp FROM audit_logs {} ORDER BY timestamp DESC, id DESC LIMIT ?",
+            filter
+        ))?;
         let rows = stmt.query_map([limit], |row| {
             Ok(cdus_common::AuditLogRecord {
                 id: row.get(0)?,
@@ -2455,5 +2587,152 @@ mod tests {
         store.delete_note("note-1").unwrap();
         assert!(store.get_note("note-1").unwrap().is_none());
         assert_eq!(store.get_all_notes().unwrap().len(), 0);
+
+        // 6. A deleted note cannot be saved again, even after a restart
+        assert!(store.is_note_deleted("note-1").unwrap());
+        assert!(!store.is_note_deleted("note-2").unwrap());
+        drop(store);
+        let store = Store::init(dir.path()).unwrap();
+        assert!(store.save_note("note-1", "t", "c", &[1], 1, 1).is_err());
+        assert!(store.get_note("note-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn feedback_leaves_out_what_older_versions_logged() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        store.append_audit_log("system", "Started").unwrap();
+        for (event_type, content) in [
+            ("sync", "Outgoing clipboard sync: secret..."),
+            (
+                "sync",
+                "Copied text from search overlay to clipboard: secret...",
+            ),
+            ("notes", "Saved note 'secret'"),
+        ] {
+            store.append_audit_log(event_type, content).unwrap();
+        }
+        let logs = store.feedback_logs().unwrap();
+        assert!(logs.ends_with("system: Started"), "{logs}");
+        assert_eq!(logs.lines().count(), 1);
+        assert_eq!(store.get_audit_logs(9).unwrap().len(), 4, "nothing is lost");
+    }
+
+    #[test]
+    fn an_absurd_timestamp_does_not_lock_a_setting() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        // As older versions stored u64::MAX.
+        let absurd = || {
+            let conn = store.state_conn.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('k', 'old', -1)",
+                [],
+            )
+            .unwrap();
+        };
+        let value = || store.get_setting("k").unwrap().unwrap().value;
+        absurd();
+        store.set_local_setting("k", "mine").unwrap();
+        assert_eq!(value(), "mine");
+        absurd();
+        assert!(store.set_setting("k", "theirs", 5).unwrap());
+        assert!(!store.set_setting("k", "absurd", u64::MAX).unwrap());
+        assert_eq!(value(), "theirs");
+    }
+
+    #[test]
+    fn test_sync_enabled() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        assert!(store.sync_enabled());
+        store.set_state("sync_enabled", "false").unwrap();
+        assert!(!store.sync_enabled());
+        store.set_setting("sync_enabled", "true", 1).unwrap();
+        assert!(store.sync_enabled());
+        store.set_setting("sync_enabled", "false", 2).unwrap();
+        assert!(!store.sync_enabled());
+    }
+
+    #[test]
+    fn test_recopied_item_stays_local_only() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+
+        let hash = store.append_event(b"secret", "Local").unwrap();
+        store.mark_event_local_only_by_hash(&hash, true).unwrap();
+        store.append_event(b"other", "Local").unwrap();
+        store.append_event(b"secret", "Local").unwrap();
+
+        assert!(store.is_content_local_only("secret").unwrap());
+        assert!(!store.is_content_local_only("other").unwrap());
+    }
+
+    #[test]
+    fn test_clipboard_limit_setting_is_used() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let fill = || {
+            for i in 0..6 {
+                let item = format!("item {}", i);
+                store.append_event(item.as_bytes(), "Local").unwrap();
+            }
+            store.get_recent_events(100).unwrap().len()
+        };
+
+        store.set_state("clipboard_limit", "4").unwrap();
+        assert_eq!(fill(), 4);
+        store.set_setting("clipboard_limit", "2", 1).unwrap();
+        assert_eq!(fill(), 2);
+        // Nonsense must not wipe the history or remove the limit.
+        store.set_setting("clipboard_limit", "0", 2).unwrap();
+        assert_eq!(fill(), 4);
+        store.set_setting("clipboard_limit", "-1", 3).unwrap();
+        assert_eq!(fill(), 4);
+        store.set_setting("clipboard_expiry_days", "-5", 1).unwrap();
+        assert_eq!(fill(), 4);
+    }
+
+    #[test]
+    fn test_interrupted_transfers_stay_resumable() {
+        let dir = tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let add = |id: &str, status: &str, confirmed: u64| {
+            store
+                .create_transfer(id, "incoming", "peer", "", "f", 100, 10, "hash")
+                .unwrap();
+            store.update_bytes_confirmed(id, confirmed).unwrap();
+            store.update_transfer_status(id, status).unwrap();
+        };
+        let status = |store: &Store, id: &str| store.get_transfer(id).unwrap().unwrap().status;
+        add("paused", "paused", 50);
+        add("running", "in_progress", 50);
+        add("empty", "in_progress", 0);
+        add("unanswered", "pending", 0);
+
+        // Loading the history long after the last activity.
+        store
+            .state_conn
+            .lock()
+            .execute("UPDATE file_transfers SET updated_at = 0", [])
+            .unwrap();
+        store.get_transfer_history(10).unwrap();
+        assert_eq!(status(&store, "paused"), "paused");
+        assert_eq!(status(&store, "running"), "paused");
+        assert_eq!(status(&store, "empty"), "failed");
+        assert_eq!(status(&store, "unanswered"), "failed");
+
+        // Restarting while a transfer runs.
+        store
+            .update_transfer_status("running", "in_progress")
+            .unwrap();
+        drop(store);
+        let store = Store::init(dir.path()).unwrap();
+        assert_eq!(status(&store, "paused"), "paused");
+        assert_eq!(status(&store, "running"), "paused");
+
+        store.clear_finished_transfers().unwrap();
+        assert!(store.get_transfer("empty").unwrap().is_none());
+        assert_eq!(status(&store, "paused"), "paused");
     }
 }

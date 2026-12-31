@@ -26,6 +26,10 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  # Compiled into the Rust code; empty when the repository variable is not set.
+  CDUS_DEFAULT_RELAY_URL: ${{ vars.CDUS_RELAY_URL }}
+
 jobs:
   # =========================================================================
   # 1. DESKTOP INSTALLER BUILDERS (LINUX, WINDOWS, MACOS)
@@ -38,7 +42,8 @@ jobs:
       matrix:
         include:
           - platform: linux
-            os: ubuntu-latest
+            # Built on the older system so that it also runs there: a newer glibc would not.
+            os: ubuntu-24.04
             artifact_pattern: |
               src-tauri/target/release/bundle/deb/*.deb
               src-tauri/target/release/bundle/appimage/*.AppImage
@@ -132,6 +137,22 @@ jobs:
     name: Android APK Release
     runs-on: ubuntu-latest
     steps:
+      # First, so a missing key fails before the long build instead of publishing an unsigned APK.
+      - name: Prepare signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository secret $name is not set, so the Android release cannot be signed."
+              exit 1
+            fi
+          done
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -177,14 +198,20 @@ jobs:
       - name: Set up Gradle Cache
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Build Debug APK
+      - name: Build Signed Release APK
+        env:
+          CDUS_RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd android
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
       - name: Copy APK with Version Name
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk cdus-android.apk
+          cp android/app/build/outputs/apk/release/app-release.apk cdus-android.apk
 
       - name: Upload Android APK Asset
         uses: softprops/action-gh-release@v2

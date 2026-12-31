@@ -9,17 +9,18 @@ use cdus_common::{IpcMessage, SyncMessage};
 use flume::{Receiver, Sender};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{
-    gossipsub, identity, noise, request_response,
+    identity, noise, request_response,
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, PeerId,
 };
 use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Default, Clone)]
 pub struct MessagePackCodec;
@@ -32,8 +33,19 @@ where
     io.read_exact(&mut len_bytes).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
 
-    let mut data = vec![0u8; len];
-    io.read_exact(&mut data).await?;
+    if len > MAX_SYNC_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Message of {} bytes is too large", len),
+        ));
+    }
+
+    // Grows with what arrives, not with what the peer claims.
+    let mut data = Vec::new();
+    io.take(len as u64).read_to_end(&mut data).await?;
+    if data.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
 
     SyncMessage::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -45,6 +57,12 @@ where
     let data = msg
         .to_vec()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if data.len() > MAX_SYNC_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Message of {} bytes is too large", data.len()),
+        ));
+    }
     let len = data.len() as u32;
     io.write_all(&len.to_be_bytes()).await?;
     io.write_all(&data).await?;
@@ -88,7 +106,6 @@ impl request_response::Codec for MessagePackCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        info!("MessagePackCodec: writing request: {:?}", request);
         write_msg(io, request).await
     }
 
@@ -101,14 +118,12 @@ impl request_response::Codec for MessagePackCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        info!("MessagePackCodec: writing response: {:?}", response);
         write_msg(io, response).await
     }
 }
 
 #[derive(NetworkBehaviour)]
 pub struct CdusBehaviour {
-    pub gossipsub: gossipsub::Behaviour,
     pub mdns: libp2p::mdns::tokio::Behaviour,
     pub identify: libp2p::identify::Behaviour,
     pub dcutr: libp2p::dcutr::Behaviour,
@@ -117,7 +132,7 @@ pub struct CdusBehaviour {
     pub stream: libp2p_stream::Behaviour,
 }
 
-use crate::pairing::SyncManager;
+use crate::pairing::{dispatch_sync_message, SyncManager, MAX_SYNC_MESSAGE};
 
 #[derive(Debug, Clone)]
 pub enum SwarmCommand {
@@ -130,12 +145,10 @@ pub struct Libp2pManager {
     keypair: identity::Keypair,
     runtime: Arc<Runtime>,
     tx: Sender<IpcMessage>,
-    sync_tx: Sender<SyncMessage>,
-    sync_rx: Receiver<SyncMessage>,
     request_tx: Sender<(PeerId, SyncMessage)>,
     request_rx: Receiver<(PeerId, SyncMessage)>,
     command_tx: Sender<SwarmCommand>,
-    command_rx: Receiver<SwarmCommand>,
+    pub(crate) command_rx: Receiver<SwarmCommand>,
     store: Arc<Store>,
     file_pool: threadpool::ThreadPool,
     stream_control: Mutex<Option<libp2p_stream::Control>>,
@@ -143,6 +156,49 @@ pub struct Libp2pManager {
     download_dir: Option<std::path::PathBuf>,
     listen_addresses: Arc<Mutex<Vec<libp2p::Multiaddr>>>,
     pub sync_manager: parking_lot::RwLock<Option<Arc<SyncManager>>>,
+}
+
+/// Requests to one peer that may wait for an answer. A connection takes 100, both ways
+/// together, and refuses the rest.
+const MAX_UNANSWERED: usize = 16;
+
+/// The messages for one peer, so that one that does not answer holds up nobody else.
+#[derive(Default)]
+struct Outbox {
+    waiting: VecDeque<SyncMessage>,
+    unanswered: usize,
+}
+
+impl Outbox {
+    fn send(&mut self, swarm: &mut libp2p::Swarm<CdusBehaviour>, peer: &PeerId, msg: SyncMessage) {
+        self.unanswered += 1;
+        swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(peer, msg);
+    }
+
+    fn send_waiting(
+        &mut self,
+        swarm: &mut libp2p::Swarm<CdusBehaviour>,
+        store: &Store,
+        sync_manager: &SyncManager,
+        peer: &PeerId,
+    ) {
+        while self.unanswered < MAX_UNANSWERED {
+            let Some(msg) = self.waiting.pop_front() else {
+                return;
+            };
+            if may_sync(store, sync_manager, peer) {
+                self.send(swarm, peer, msg);
+            } else {
+                warn!(
+                    "Not sending sync message to unpaired or disconnected peer {}",
+                    peer
+                );
+            }
+        }
+    }
 }
 
 impl Libp2pManager {
@@ -170,7 +226,6 @@ impl Libp2pManager {
             .enable_all()
             .build()?;
 
-        let (sync_tx, sync_rx) = flume::unbounded();
         let (request_tx, request_rx) = flume::unbounded();
         let (command_tx, command_rx) = flume::unbounded();
 
@@ -179,8 +234,6 @@ impl Libp2pManager {
             keypair,
             runtime: Arc::new(runtime),
             tx,
-            sync_tx,
-            sync_rx,
             request_tx,
             request_rx,
             command_tx,
@@ -205,10 +258,6 @@ impl Libp2pManager {
         self.peer_id
     }
 
-    pub fn get_sync_tx(&self) -> Sender<SyncMessage> {
-        self.sync_tx.clone()
-    }
-
     pub fn get_listen_addresses(&self) -> Vec<libp2p::Multiaddr> {
         self.listen_addresses.lock().clone()
     }
@@ -227,11 +276,11 @@ impl Libp2pManager {
 
     pub fn start(&self, sync_manager: Arc<SyncManager>) {
         *self.sync_manager.write() = Some(Arc::clone(&sync_manager));
+        sync_manager.attach_libp2p(Arc::clone(&self.store), self.request_tx.clone());
         let runtime = Arc::clone(&self.runtime);
         let runtime_for_pool = Arc::clone(&self.runtime);
         let keypair = self.keypair.clone();
         let tx = self.tx.clone();
-        let sync_rx = self.sync_rx.clone();
         let request_rx = self.request_rx.clone();
         let command_rx = self.command_rx.clone();
         let store = Arc::clone(&self.store);
@@ -255,17 +304,6 @@ impl Libp2pManager {
                     .with_quic()
                     .with_relay_client(noise::Config::new, yamux::Config::default).expect("Relay client config")
                     .with_behaviour(|key, relay_client| {
-                        let gossipsub_config = gossipsub::ConfigBuilder::default()
-                            .heartbeat_interval(Duration::from_secs(10))
-                            .validation_mode(gossipsub::ValidationMode::Strict)
-                            .build()
-                            .expect("Valid config");
-
-                        let gossipsub = gossipsub::Behaviour::new(
-                            gossipsub::MessageAuthenticity::Signed(key.clone()),
-                            gossipsub_config,
-                        ).expect("Valid behaviour");
-
                         let identify = libp2p::identify::Behaviour::new(
                             libp2p::identify::Config::new("/cdus/1.0.0".into(), key.public()),
                         );
@@ -285,7 +323,6 @@ impl Libp2pManager {
                         ).expect("Valid mdns behaviour");
 
                         CdusBehaviour {
-                            gossipsub,
                             mdns,
                             identify,
                             dcutr: libp2p::dcutr::Behaviour::new(key.public().to_peer_id()),
@@ -294,6 +331,8 @@ impl Libp2pManager {
                             stream: libp2p_stream::Behaviour::new(),
                         }
                     }).expect("Behaviour config")
+                    // Nothing else keeps a connection open between two sync messages.
+                    .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(u64::MAX)))
                     .build();
 
                 let mut stream_control = swarm.behaviour_mut().stream.new_control();
@@ -302,21 +341,19 @@ impl Libp2pManager {
 
                 let _ = control_tx.send(stream_control.clone());
 
-                let topic = gossipsub::IdentTopic::new("cdus/sync/v1");
-                swarm.behaviour_mut().gossipsub.subscribe(&topic).expect("Gossipsub subscribe");
-
                 swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse().expect("Valid multiaddr")).expect("Listen on TCP");
                 swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("Valid multiaddr")).expect("Listen on QUIC");
 
                 info!("Libp2p swarm started. Peer ID: {}", peer_id);
+                let mut outboxes: HashMap<PeerId, Outbox> = HashMap::new();
 
                 loop {
                     tokio::select! {
                         incoming = incoming_streams.next() => {
                             if let Some((peer, stream)) = incoming {
                                 info!("Incoming file stream from {}", peer);
-                                if !matches!(store.is_device_paired(&peer.to_string()), Ok(true)) {
-                                    error!("Incoming file stream rejected: Peer {} is not paired", peer);
+                                if !may_sync(&store, &sync_manager, &peer) {
+                                    error!("Incoming file stream rejected: Peer {} is not paired or was disconnected", peer);
                                     continue;
                                 }
                                 let store_clone = Arc::clone(&store);
@@ -374,94 +411,66 @@ impl Libp2pManager {
                                     info!("Libp2p listen address expired: {:?}", address);
                                     listen_addresses_clone.lock().retain(|a| a != &address);
                                 }
+                                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                                    sync_manager.set_libp2p_connected(peer_id, true);
+                                    if sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                        info!("Closing libp2p connection: the user disconnected {}", peer_id);
+                                        let _ = swarm.disconnect_peer_id(peer_id);
+                                    }
+                                }
+                                SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                                    sync_manager.set_libp2p_connected(peer_id, false);
+                                    // Sending would dial it. It is greeted when it is back.
+                                    if let Some(outbox) = outboxes.get_mut(&peer_id) {
+                                        outbox.waiting.clear();
+                                    }
+                                }
                                 SwarmEvent::Behaviour(event) => {
                                     match event {
                                         CdusBehaviourEvent::Mdns(libp2p::mdns::Event::Discovered(list)) => {
                                             for (peer_id, multiaddr) in list {
                                                 info!("mDNS discovered libp2p peer: {} at {}", peer_id, multiaddr);
-                                                let _ = swarm.dial(multiaddr.clone());
-                                                swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+                                                if !sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                                    let _ = swarm.dial(multiaddr.clone());
+                                                }
                                             }
                                         }
                                         CdusBehaviourEvent::Mdns(libp2p::mdns::Event::Expired(list)) => {
                                             for (peer_id, multiaddr) in list {
                                                 info!("mDNS peer expired: {} at {}", peer_id, multiaddr);
-                                                swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
-                                            }
-                                        }
-                                        CdusBehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
-                                            if let Ok(sync_msg) = SyncMessage::from_slice(&message.data) {
-                                                // Verify peer is paired
-                                                if let Ok(true) = store.is_device_paired(&propagation_source.to_string()) {
-                                                    match sync_msg {
-                                                        SyncMessage::ClipboardUpdate { content, timestamp } => {
-                                                            let _ = tx.send(IpcMessage::SetClipboard {
-                                                                content,
-                                                                timestamp,
-                                                                source: format!("libp2p:{}", propagation_source)
-                                                            });
-                                                        }
-                                                        SyncMessage::NotificationMirror(payload) => {
-                                                            let _ = tx.send(IpcMessage::NotificationMirrored(payload));
-                                                        }
-                                                        SyncMessage::NotificationDismiss { key } => {
-                                                            let _ = tx.send(IpcMessage::NotificationDismissed { key });
-                                                        }
-                                                        SyncMessage::PeerExchange { peers } => {
-                                                            info!("Received PEX via Gossipsub from {} ({} peers)", propagation_source, peers.len());
-                                                            apply_pex_records(&mut swarm, &peers);
-                                                        }
-                                                        SyncMessage::Disconnect => {
-                                                            info!("Received Disconnect request over Gossipsub from {}", propagation_source);
-                                                        }
-                                                        SyncMessage::SettingsUpdate { settings } => {
-                                                            info!("Received SettingsUpdate via Gossipsub from {} ({} settings)", propagation_source, settings.len());
-                                                            for setting in settings {
-                                                                let _ = tx.send(IpcMessage::SettingChanged {
-                                                                    key: setting.key,
-                                                                    value: setting.value,
-                                                                    timestamp: setting.timestamp,
-                                                                });
-                                                            }
-                                                        }
-                                                        SyncMessage::DeviceRevocation { device_id, revoked_by, .. } => {
-                                                            info!("Received DeviceRevocation for {} (by {}) via Gossipsub", device_id, revoked_by);
-                                                            let _ = tx.send(IpcMessage::RevokeDevice { uuid: device_id });
-                                                        }
-                                                        SyncMessage::NoteSync { doc_id, sync_message } => {
-                                                            let _ = tx.send(IpcMessage::ApplyNoteSync {
-                                                                doc_id,
-                                                                sync_message,
-                                                                source: propagation_source.to_string(),
-                                                            });
-                                                        }
-                                                        SyncMessage::NoteDelete { doc_id } => {
-                                                            let _ = tx.send(IpcMessage::ApplyNoteDelete {
-                                                                doc_id,
-                                                                source: propagation_source.to_string(),
-                                                            });
-                                                        }
-                                                        SyncMessage::Ping | SyncMessage::Pong => {}
-                                                    }
-                                                }
                                             }
                                         }
                                         CdusBehaviourEvent::RequestResponse(request_response::Event::Message { peer, message, .. }) => {
+                                            if matches!(message, request_response::Message::Response { .. }) {
+                                                let outbox = outboxes.entry(peer).or_default();
+                                                outbox.unanswered = outbox.unanswered.saturating_sub(1);
+                                                outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
+                                            }
+                                            // Anyone on the network can connect; only paired devices are heard or answered.
+                                            if !may_sync(&store, &sync_manager, &peer) {
+                                                warn!("Dropping libp2p message from unpaired or disconnected peer {}", peer);
+                                                // It has now heard that it was removed.
+                                                if matches!(message, request_response::Message::Response { .. }) {
+                                                    let _ = swarm.disconnect_peer_id(peer);
+                                                }
+                                                continue;
+                                            }
                                             match message {
                                                 request_response::Message::Request { request, channel, .. } => {
-                                                    info!("Received libp2p Request from {}: {:?}", peer, request);
                                                     let response = match request {
                                                         SyncMessage::PeerExchange { ref peers } => {
                                                             info!("Processing PEX Request from {} ({} peers)", peer, peers.len());
                                                             apply_pex_records(&mut swarm, peers);
                                                             SyncMessage::PeerExchange { peers: get_local_pex_records(&store) }
                                                         }
-                                                        other => other,
+                                                        request => {
+                                                            dispatch_sync_message(request, &peer.to_string(), format!("libp2p:{}", peer), &tx);
+                                                            SyncMessage::Pong
+                                                        }
                                                     };
                                                     let _ = swarm.behaviour_mut().request_response.send_response(channel, response);
                                                 }
                                                 request_response::Message::Response { response, .. } => {
-                                                    info!("Received libp2p Response from {}: {:?}", peer, response);
                                                     if let SyncMessage::PeerExchange { ref peers } = response {
                                                         info!("Processing PEX Response from {} ({} peers)", peer, peers.len());
                                                         apply_pex_records(&mut swarm, peers);
@@ -469,24 +478,36 @@ impl Libp2pManager {
                                                 }
                                             }
                                         }
+                                        CdusBehaviourEvent::RequestResponse(request_response::Event::OutboundFailure { peer, error, .. }) => {
+                                            warn!("Sync message to {} failed: {}", peer, error);
+                                            let outbox = outboxes.entry(peer).or_default();
+                                            outbox.unanswered = outbox.unanswered.saturating_sub(1);
+                                            if may_sync(&store, &sync_manager, &peer) {
+                                                // Greeting it again brings these.
+                                                outbox.waiting.retain(|m| {
+                                                    !matches!(m, SyncMessage::NoteSync { .. } | SyncMessage::SettingsUpdate { .. })
+                                                });
+                                                sync_manager.delivery_failed(peer);
+                                            } else {
+                                                let _ = swarm.disconnect_peer_id(peer);
+                                            }
+                                            outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
+                                        }
                                         _ => {}
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        msg = sync_rx.recv_async() => {
-                            if let Ok(sync_msg) = msg {
-                                if let Ok(data) = sync_msg.to_vec() {
-                                    if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic.clone(), data) {
-                                        error!("Gossipsub publish failed: {}", e);
-                                    }
-                                }
-                            }
-                        }
                         req = request_rx.recv_async() => {
                             if let Ok((peer, sync_msg)) = req {
-                                swarm.behaviour_mut().request_response.send_request(&peer, sync_msg);
+                                let outbox = outboxes.entry(peer).or_default();
+                                if matches!(sync_msg, SyncMessage::Disconnect | SyncMessage::DeviceRevocation { .. }) {
+                                    outbox.send(&mut swarm, &peer, sync_msg);
+                                } else {
+                                    outbox.waiting.push_back(sync_msg);
+                                    outbox.send_waiting(&mut swarm, &store, &sync_manager, &peer);
+                                }
                             }
                         }
                         cmd = command_rx.recv_async() => {
@@ -495,7 +516,9 @@ impl Libp2pManager {
                                     SwarmCommand::AddAddress(peer_id, addr) => {
                                         info!("Manually adding address for {}: {}", peer_id, addr);
                                         swarm.add_peer_address(peer_id, addr);
-                                        let _ = swarm.dial(peer_id);
+                                        if !sync_manager.is_manually_disconnected(&peer_id.to_string()) {
+                                            let _ = swarm.dial(peer_id);
+                                        }
                                     }
                                     SwarmCommand::Disconnect(peer_id) => {
                                         info!("Manually disconnecting libp2p peer: {}", peer_id);
@@ -518,10 +541,10 @@ impl Libp2pManager {
         &self,
         peer_id: PeerId,
     ) -> Result<crate::file_transfer::Libp2pFileStream> {
-        let is_paired = matches!(self.store.is_device_paired(&peer_id.to_string()), Ok(true));
-        if !is_paired {
+        let sync_manager = self.sync_manager.read().clone();
+        if !sync_manager.is_some_and(|s| may_sync(&self.store, &s, &peer_id)) {
             return Err(anyhow::anyhow!(
-                "Cannot open stream: Peer {} is not paired",
+                "Cannot open stream: Peer {} is not paired or was disconnected",
                 peer_id
             ));
         }
@@ -546,6 +569,12 @@ impl Libp2pManager {
     pub fn disconnect_peer(&self, peer_id: PeerId) {
         let _ = self.command_tx.send(SwarmCommand::Disconnect(peer_id));
     }
+}
+
+/// Whether to exchange anything with this peer: it is paired, and the user has not disconnected it.
+fn may_sync(store: &Store, sync_manager: &SyncManager, peer: &PeerId) -> bool {
+    let id = peer.to_string();
+    !sync_manager.is_manually_disconnected(&id) && matches!(store.is_device_paired(&id), Ok(true))
 }
 
 fn apply_pex_records(
@@ -628,5 +657,264 @@ mod tests {
                 .unwrap();
             assert_eq!(msg, decoded);
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_length_prefix_is_rejected() {
+        // The claimed bytes never come: a reader that trusts the claim fails
+        // with UnexpectedEof, after allocating them.
+        for len in [u32::MAX, MAX_SYNC_MESSAGE as u32 + 1] {
+            let err = read_msg(&mut Cursor::new(len.to_be_bytes()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let mut cut_off = 100u32.to_be_bytes().to_vec();
+        cut_off.push(0);
+        let err = read_msg(&mut Cursor::new(cut_off)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A running manager, and a bare peer connected to it.
+    struct Net {
+        store: Arc<Store>,
+        sync: Arc<SyncManager>,
+        ipc: Receiver<IpcMessage>,
+        peer: PeerId,
+        ask: Sender<SyncMessage>,
+        /// What the bare peer sees: requests as Ok, replies to its own as Err.
+        seen: Receiver<std::result::Result<SyncMessage, Option<SyncMessage>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn net() -> Net {
+        net_with_delay(Duration::ZERO)
+    }
+
+    /// The bare peer answers each request after `delay`.
+    fn net_with_delay(delay: Duration) -> Net {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::init(dir.path()).unwrap());
+        let (tx, ipc) = flume::unbounded();
+        let ftm = Arc::new(FileTransferManager::new(
+            Arc::clone(&store),
+            flume::unbounded().0,
+        ));
+        let key: [u8; 32] = rand::random();
+        let manager = Libp2pManager::new(key.to_vec(), tx, Arc::clone(&store), ftm).unwrap();
+        let sync = Arc::new(SyncManager::new());
+        manager.start(Arc::clone(&sync));
+        let addr = loop {
+            let addrs = manager.get_listen_addresses();
+            if let Some(a) = addrs
+                .iter()
+                .find(|a| a.to_string().contains("127.0.0.1/tcp"))
+            {
+                break a.clone();
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+
+        let key = identity::Keypair::generate_ed25519();
+        let peer = PeerId::from(key.public());
+        let target = manager.get_peer_id();
+        let (ask, asked) = flume::unbounded::<SyncMessage>();
+        let (seen_tx, seen) = flume::unbounded();
+        manager.runtime_handle().spawn(async move {
+            let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
+                .with_tokio()
+                .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+                .unwrap()
+                .with_behaviour(|_| {
+                    request_response::Behaviour::with_codec(
+                        MessagePackCodec,
+                        [(
+                            libp2p::StreamProtocol::new("/cdus/sync/1.0.0"),
+                            request_response::ProtocolSupport::Full,
+                        )],
+                        request_response::Config::default(),
+                    )
+                })
+                .unwrap()
+                .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+                .build();
+            swarm.dial(addr).unwrap();
+            let (answer, answers) = flume::unbounded();
+            loop {
+                tokio::select! {
+                    Ok(channel) = answers.recv_async() => {
+                        let _ = swarm.behaviour_mut().send_response(channel, SyncMessage::Pong);
+                    }
+                    msg = asked.recv_async() => match msg {
+                        Ok(msg) => { swarm.behaviour_mut().send_request(&target, msg); }
+                        Err(_) => return,
+                    },
+                    event = swarm.select_next_some() => {
+                        let _ = match event {
+                            SwarmEvent::Behaviour(request_response::Event::Message { message, .. }) => match message {
+                                request_response::Message::Request { request, channel, .. } => {
+                                    let answer = answer.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(delay).await;
+                                        let _ = answer.send(channel);
+                                    });
+                                    seen_tx.send(Ok(request))
+                                }
+                                request_response::Message::Response { response, .. } => seen_tx.send(Err(Some(response))),
+                            },
+                            SwarmEvent::Behaviour(request_response::Event::OutboundFailure { .. }) => seen_tx.send(Err(None)),
+                            _ => Ok(()),
+                        };
+                    }
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        while !sync.libp2p_connected(&peer) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no connection");
+            thread::sleep(Duration::from_millis(50));
+        }
+        Net {
+            store,
+            sync,
+            ipc,
+            peer,
+            ask,
+            seen,
+            _dir: dir,
+        }
+    }
+
+    fn clip(content: &str) -> SyncMessage {
+        SyncMessage::ClipboardUpdate {
+            content: content.into(),
+            timestamp: 1,
+        }
+    }
+
+    #[test]
+    fn unpaired_peer_gets_nothing_and_is_ignored() {
+        let net = net();
+        net.store
+            .add_paired_device("friend", "Friend", None)
+            .unwrap();
+        let wait = Duration::from_secs(5);
+
+        net.ask
+            .send(SyncMessage::PeerExchange { peers: vec![] })
+            .unwrap();
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Err(None), "PEX list");
+        net.ask.send(clip("evil")).unwrap();
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Err(None));
+        assert!(net.ipc.is_empty(), "message was accepted");
+
+        assert!(net.sync.peer_ids().is_empty());
+        assert!(!net.sync.send_to_peer(&net.peer.to_string(), clip("secret")));
+        net.sync.broadcast(clip("secret"));
+        assert!(net.seen.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn paired_peer_syncs_over_libp2p() {
+        let net = net();
+        let id = net.peer.to_string();
+        net.store.add_paired_device(&id, "Friend", None).unwrap();
+        let wait = Duration::from_secs(5);
+
+        net.ask
+            .send(SyncMessage::PeerExchange { peers: vec![] })
+            .unwrap();
+        match net.seen.recv_timeout(wait).unwrap() {
+            Err(Some(SyncMessage::PeerExchange { peers })) => assert_eq!(peers[0].node_id, id),
+            other => panic!("expected the PEX list, got {other:?}"),
+        }
+        net.ask.send(clip("hello")).unwrap();
+        assert_eq!(
+            net.seen.recv_timeout(wait).unwrap(),
+            Err(Some(SyncMessage::Pong))
+        );
+        match net.ipc.recv_timeout(wait).unwrap() {
+            IpcMessage::SetClipboard { content, .. } => assert_eq!(content, "hello"),
+            other => panic!("expected a clipboard update, got {other:?}"),
+        }
+
+        assert_eq!(net.sync.peer_ids(), vec![id.clone()]);
+        assert!(!net.sync.is_connected(&id), "auto-reconnect relies on this");
+        net.sync.broadcast(clip("to all"));
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Ok(clip("to all")));
+        assert!(net.sync.send_to_peer(&id, clip("to one")));
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Ok(clip("to one")));
+
+        // With a direct session the message goes there, and only there.
+        let (direct, rx) = flume::unbounded();
+        net.sync
+            .add_peer(id, direct, cdus_common::TransportType::Lan);
+        net.sync.broadcast(clip("direct"));
+        assert_eq!(rx.recv_timeout(wait).unwrap(), clip("direct"));
+        assert!(net.seen.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn a_disconnected_device_is_neither_heard_nor_told_anything() {
+        let net = net();
+        let id = net.peer.to_string();
+        net.store.add_paired_device(&id, "Friend", None).unwrap();
+        // The connection is still open, as in the moment after the user's click.
+        net.sync.mark_manually_disconnected(&id);
+        net.ask.send(clip("in")).unwrap();
+        let answer = net.seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(answer, Err(None));
+        assert!(net.ipc.is_empty(), "message was accepted");
+        assert!(net.sync.peer_ids().is_empty());
+        assert!(!net.sync.send_to_peer(&id, clip("out")));
+        net.sync.broadcast(clip("out"));
+        assert!(net.seen.recv_timeout(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn many_messages_at_once_all_arrive() {
+        let net = net_with_delay(Duration::from_millis(50));
+        let id = net.peer.to_string();
+        net.store.add_paired_device(&id, "Friend", None).unwrap();
+        for i in 0..300 {
+            assert!(net.sync.send_to_peer(&id, clip(&i.to_string())));
+        }
+        let mut missing: std::collections::HashSet<_> = (0..300).map(|i| i.to_string()).collect();
+        while let Ok(msg) = net.seen.recv_timeout(Duration::from_secs(2)) {
+            if let Ok(SyncMessage::ClipboardUpdate { content, .. }) = msg {
+                missing.remove(&content);
+            }
+        }
+        assert!(missing.is_empty(), "{} of 300 are missing", missing.len());
+    }
+
+    #[test]
+    fn relay_session_does_not_replace_libp2p() {
+        let net = net();
+        let id = net.peer.to_string();
+        net.store.add_paired_device(&id, "Friend", None).unwrap();
+        let (wait, quiet) = (Duration::from_secs(5), Duration::from_secs(1));
+        let (relay, rx) = flume::unbounded();
+        net.sync
+            .add_peer(id.clone(), relay, cdus_common::TransportType::Relay);
+
+        // Once, and over libp2p, which is direct.
+        net.sync.broadcast(clip("to all"));
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Ok(clip("to all")));
+        assert!(net.sync.send_to_peer(&id, clip("to one")));
+        assert_eq!(net.seen.recv_timeout(wait).unwrap(), Ok(clip("to one")));
+        assert!(net.seen.recv_timeout(quiet).is_err() && rx.is_empty());
+
+        // This one is for the session itself.
+        assert!(net.sync.send_to_peer(&id, SyncMessage::Disconnect));
+        net.sync.broadcast(SyncMessage::Disconnect);
+        assert_eq!(rx.drain().count(), 2);
+
+        // The relay is what is left without libp2p.
+        net.sync.set_libp2p_connected(net.peer, false);
+        net.sync.broadcast(clip("to all"));
+        assert!(net.sync.send_to_peer(&id, clip("to one")));
+        assert_eq!(rx.drain().count(), 2);
+        assert!(net.seen.recv_timeout(quiet).is_err());
     }
 }

@@ -88,7 +88,7 @@ fun NotesScreen() {
 
             override fun onNoteDeleted(docId: String) {
                 coroutineScope.launch(Dispatchers.Main) {
-                    notesList = notesList.filter { it.docId !== docId }
+                    notesList = notesList.filter { it.docId != docId }
                     if (selectedNote?.docId == docId) {
                         showEditor = false
                         selectedNote = null

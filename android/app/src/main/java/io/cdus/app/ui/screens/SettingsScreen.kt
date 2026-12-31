@@ -197,7 +197,7 @@ fun SettingsScreen() {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = if (isLocalDeviceRevoked) {
-                        "REMOTE LOCKOUT ACTIVE: This device has been remotely revoked by an authorized peer. All session keys and paired devices have been wiped. Re-enrollment via QR pairing is required to rejoin."
+                        "REMOTE LOCKOUT ACTIVE: This device has been remotely revoked by an authorized peer. All session keys and paired devices have been wiped. To use it again, clear this app's data or reinstall the app, then pair it as a new device. This also erases its notes and history."
                     } else {
                         "Mesh Status: Active & Authorized. Cryptographic keys are intact and enrolled in your trusted personal device mesh."
                     },

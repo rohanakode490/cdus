@@ -49,7 +49,8 @@ if __name__ == "__main__":
         print(send_ipc(sock, {"PairWithIp": {"ip": ip, "port": port}}))
     elif cmd == "confirm":
         accepted = sys.argv[3].lower() == "true"
-        print(send_ipc(sock, {"ConfirmPairing": accepted}))
+        node_id = send_ipc(sock, "GetPairingStatus")["PairingStatusResponse"]["node_id"]
+        print(send_ipc(sock, {"ConfirmPairing": {"node_id": node_id, "accepted": accepted}}))
     elif cmd == "get_status":
         print(send_ipc(sock, "GetPairingStatus"))
     elif cmd == "get_paired":

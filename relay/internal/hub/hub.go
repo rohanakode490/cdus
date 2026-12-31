@@ -19,7 +19,7 @@ const (
 	writeWait      = 10 * time.Second
 	pongWait       = 60 * time.Second
 	pingPeriod     = (pongWait * 9) / 10
-	maxMessageSize = 4096 // 4KB as per design
+	maxMessageSize = 32 << 10 // clients send 16 KB at a time, which base64 makes larger
 )
 
 var upgrader = websocket.Upgrader{

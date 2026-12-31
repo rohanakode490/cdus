@@ -45,6 +45,7 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
     private val FILE_CHANNEL_ID = "file_transfer_channel"
     private val NOTIFICATION_ID = 1
     private val FILE_NOTIFICATION_ID = 2
+    private val REVOKED_NOTIFICATION_ID = 4 // 3 is FileTransferForegroundService
     private lateinit var clipboardManager: ClipboardManager
     private var lastClipboardContent: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -201,7 +202,7 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
             Logger.d("Ignoring remote clipboard update from $source because clipboard sync is disabled")
             return
         }
-        Logger.i("Received remote clipboard update from $source: $content")
+        Logger.i("Received remote clipboard update from $source")
         if (content != lastClipboardContent) {
             lastClipboardContent = content
 
@@ -249,7 +250,8 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
                 status = TransferStatus.INCOMING,
                 nodeId = nodeId,
                 senderLabel = senderLabel,
-                totalBytes = totalBytes.toLong()
+                totalBytes = totalBytes.toLong(),
+                incoming = true
             )
         )
 
@@ -318,7 +320,8 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
                 status = TransferStatus.DOWNLOADING,
                 nodeId = existing?.nodeId,
                 senderLabel = existing?.senderLabel,
-                totalBytes = totalBytes.toLong()
+                totalBytes = totalBytes.toLong(),
+                incoming = true
             )
         )
     }
@@ -362,6 +365,8 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
         
         // Find total bytes for speed calculation
         val info = FileTransferManager.transfers[transferId]
+        // Sent before the transfer was cancelled.
+        if (info?.status == TransferStatus.PAUSED) return
         val totalBytes = (1024L * 1024L * 1024L).toFloat() // Default for 1GB benchmark if unknown
         // We actually need totalBytes from Rust but UniFFI doesn't pass it here.
         // We can estimate from progress if we have the initial totalBytes.
@@ -468,13 +473,13 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
         notificationManager.notify(FILE_NOTIFICATION_ID, notification)
     }
 
-    override fun onTransferError(transferId: String, error: String) {
-        Logger.e("Transfer error for $transferId: $error")
-        FileTransferManager.markError(transferId, error)
+    override fun onTransferError(transferId: String, error: String, paused: Boolean) {
+        Logger.e("Transfer error for $transferId (paused: $paused): $error")
+        FileTransferManager.markError(transferId, error, paused)
 
         val notification = NotificationCompat.Builder(this, FILE_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("Transfer Failed")
+            .setContentTitle(if (paused) "Transfer Paused" else "Transfer Failed")
             .setContentText(error)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
@@ -555,6 +560,36 @@ class SyncService : Service(), ClipboardListener, FileTransferListener, Notifica
             io.cdus.app.data.DeviceManager.isRelayConnected.value = connected
             io.cdus.app.data.DeviceManager.relayError.value = error
         }
+    }
+
+    // The same preferences that SettingsScreen writes.
+    override fun onSettingChanged(key: String, value: String) {
+        val editor = getSharedPreferences("cdus_settings", Context.MODE_PRIVATE).edit()
+        when (key) {
+            "sync_enabled" -> value.toBooleanStrictOrNull()?.let { editor.putBoolean("clipboard_sync", it).apply() }
+            "clipboard_limit" -> value.toFloatOrNull()?.let { editor.putInt("history_limit", it.toInt()).apply() }
+        }
+    }
+
+    override fun onLocalDeviceRevoked() {
+        Logger.w("This device was revoked")
+        val openApp = android.app.PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, io.cdus.app.MainActivity::class.java),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(this, FILE_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("This device was revoked")
+            .setContentText("It no longer syncs, and its paired devices were removed.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openApp)
+            .setAutoCancel(true)
+            .build()
+
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.notify(REVOKED_NOTIFICATION_ID, notification)
     }
 
     override fun onAlreadyPaired(nodeId: String, label: String) {

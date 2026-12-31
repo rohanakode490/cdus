@@ -5,6 +5,7 @@ use cdus_common::IpcMessage;
 use ed25519_dalek::{Signer, SigningKey};
 use flume::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,13 +28,6 @@ pub struct SignalMessage {
     pub payload: String, // Base64 encoded from Go
 }
 
-#[derive(Deserialize, Debug, Clone)]
-pub struct TurnCredentials {
-    pub username: String,
-    pub password: String,
-    pub urls: Vec<String>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum RelayIncomingMessage {
@@ -46,8 +40,30 @@ pub struct RevocationEvent {
     pub revoked_uuid: String,
 }
 
-/// The relay rejects requests over 64 KiB, and JSON escaping adds to the size.
-const MAX_LOG_BYTES: usize = 32 << 10;
+/// Relay used when none is configured. Release builds set `CDUS_DEFAULT_RELAY_URL`.
+pub const DEFAULT_RELAY_URL: &str = match option_env!("CDUS_DEFAULT_RELAY_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "http://localhost:8080",
+};
+
+/// The relay rejects larger requests.
+const MAX_BODY_BYTES: usize = 64 << 10;
+
+/// The longest start of `s` that takes at most `room` bytes once escaped as JSON.
+fn fit_json(s: &str, mut room: usize) -> &str {
+    for (i, c) in s.char_indices() {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        if size > room {
+            return &s[..i];
+        }
+        room -= size;
+    }
+    s
+}
 
 #[derive(Clone)]
 pub struct RelayManager {
@@ -68,7 +84,7 @@ impl RelayManager {
         (
             Self {
                 node_id,
-                relay_url,
+                relay_url: relay_url.trim().trim_end_matches('/').to_string(),
                 tx,
                 outgoing_tx,
                 identity: None,
@@ -130,20 +146,17 @@ impl RelayManager {
         request
     }
 
-    /// Sends user feedback. `logs` is cut to fit the relay's request limit.
+    /// Sends user feedback, cut to fit the relay's request limit: `logs` first, then `content`.
     pub fn send_feedback(&self, content: &str, logs: &str) -> Result<()> {
-        let mut end = logs.len().min(MAX_LOG_BYTES);
-        while !logs.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.upload(
-            "/v1/feedback",
-            serde_json::json!({
-                "device_uuid": self.node_id,
-                "content": content,
-                "logs": &logs[..end],
-            }),
-        )
+        self.upload("/v1/feedback", self.feedback_body(content, logs))
+    }
+
+    fn feedback_body(&self, content: &str, logs: &str) -> serde_json::Value {
+        let body = |content: &str, logs: &str| serde_json::json!({ "device_uuid": self.node_id, "content": content, "logs": logs });
+        let room =
+            |content: &str| MAX_BODY_BYTES.saturating_sub(body(content, "").to_string().len());
+        let content = fit_json(content, room(""));
+        body(content, fit_json(logs, room(content)))
     }
 
     pub fn send_telemetry(&self, payload: &str) -> Result<()> {
@@ -164,47 +177,27 @@ impl RelayManager {
         Ok(())
     }
 
-    pub fn relay_url(&self) -> &str {
-        &self.relay_url
-    }
-
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
 
-    pub fn get_turn_credentials(&self) -> Result<TurnCredentials> {
-        let url = format!("{}/v1/turn?uuid={}", self.relay_url, self.node_id);
-        info!("Fetching TURN credentials from relay at {}...", url);
-
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(5))
-            .build();
-
-        let resp = match self.signed(agent.get(&url), "/v1/turn", b"").call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(403, _)) => {
-                error!("Relay rejected TURN credentials: Device is REVOKED (403 Forbidden)");
+    /// Describes a failed request, and locks this device out if the relay says it is revoked.
+    /// Only the body tells: a proxy or another program on this address may answer 403 too.
+    fn refusal(&self, what: &str, e: ureq::Error) -> anyhow::Error {
+        let message = anyhow::anyhow!("{}: {}", what, e);
+        if let ureq::Error::Status(403, resp) = e {
+            let mut body = String::new();
+            let read = resp.into_reader().take(64).read_to_string(&mut body);
+            // 64 bytes read means there may be more.
+            if matches!(read, Ok(n) if n < 64) && body.trim() == "revoked" {
+                error!("Relay: {}: this device is REVOKED", what);
                 let _ = self.tx.send(IpcMessage::RevokeDevice {
                     uuid: self.node_id.clone(),
                 });
-                return Err(anyhow::anyhow!("Device is revoked by relay"));
+                return anyhow::anyhow!("Device is revoked by relay");
             }
-            Err(e) => return Err(anyhow::anyhow!("Failed to fetch TURN credentials: {}", e)),
-        };
-
-        if resp.status() == 200 {
-            let creds: TurnCredentials = resp.into_json()?;
-            Ok(creds)
-        } else {
-            let err_msg = resp
-                .into_string()
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            error!("Failed to fetch TURN credentials: {}", err_msg);
-            Err(anyhow::anyhow!(
-                "Failed to fetch TURN credentials: {}",
-                err_msg
-            ))
         }
+        message
     }
 
     pub fn send_signal(&self, target_uuid: String, payload: Vec<u8>) -> Result<()> {
@@ -239,14 +232,7 @@ impl RelayManager {
             .send_bytes(&body)
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(403, _)) => {
-                error!("Relay rejected registration: Device is REVOKED (403 Forbidden)");
-                let _ = self.tx.send(IpcMessage::RevokeDevice {
-                    uuid: self.node_id.clone(),
-                });
-                return Err(anyhow::anyhow!("Device is revoked by relay"));
-            }
-            Err(e) => return Err(anyhow::anyhow!("Registration failed: {}", e)),
+            Err(e) => return Err(self.refusal("Registration failed", e)),
         };
 
         if resp.status() == 201 || resp.status() == 200 {
@@ -289,7 +275,7 @@ impl RelayManager {
     }
 
     pub fn start_signaling_loop(&self, outgoing_rx: Receiver<SignalMessage>) {
-        let base_url = self.relay_url.trim().trim_end_matches('/');
+        let base_url = self.relay_url.as_str();
         let ws_url = if base_url.starts_with("https://") {
             base_url.replace("https://", "wss://")
         } else if base_url.starts_with("http://") {
@@ -367,7 +353,7 @@ impl RelayManager {
                                                 RelayIncomingMessage::Signal(signal) => {
                                                     match general_purpose::STANDARD.decode(&signal.payload) {
                                                         Ok(decoded_payload) => {
-                                                            info!("Relay: Received message from {} ({} bytes)", signal.source_uuid, decoded_payload.len());
+                                                            debug!("Relay: Received message from {} ({} bytes)", signal.source_uuid, decoded_payload.len());
                                                             let _ = tx.send(IpcMessage::RelayMessage {
                                                                 source_uuid: signal.source_uuid,
                                                                 payload: decoded_payload
@@ -451,10 +437,9 @@ impl RelayManager {
                     Err(e) => {
                         if let tungstenite::Error::Http(ref resp) = e {
                             if resp.status() == tungstenite::http::StatusCode::FORBIDDEN {
-                                error!("Relay: Connection rejected with 403 Forbidden - Device is REVOKED!");
-                                let _ = tx.send(IpcMessage::RevokeDevice {
-                                    uuid: manager.node_id.clone(),
-                                });
+                                // The body may be cut off here: registering gets the full answer
+                                // and locks the device out if it is revoked.
+                                let _ = manager.register();
                             }
                         }
                         let err_msg = format!("Connection failed: {}", e);
@@ -476,37 +461,6 @@ mod tests {
     use super::*;
     use flume;
     use httpmock::prelude::*;
-
-    #[test]
-    fn test_get_turn_credentials() {
-        let server = MockServer::start();
-        let node_id = "test-node".to_string();
-        let (tx, _) = flume::unbounded();
-
-        let relay = RelayManager {
-            node_id: node_id.clone(),
-            relay_url: server.base_url(),
-            tx,
-            outgoing_tx: flume::unbounded().0,
-            identity: None,
-        };
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/v1/turn")
-                .query_param("uuid", &node_id);
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(r#"{"username":"user","password":"pass","urls":["turn:localhost:3478"]}"#);
-        });
-
-        let creds = relay.get_turn_credentials().unwrap();
-        mock.assert();
-
-        assert_eq!(creds.username, "user");
-        assert_eq!(creds.password, "pass");
-        assert_eq!(creds.urls[0], "turn:localhost:3478");
-    }
 
     #[test]
     fn test_relay_incoming_message_deser() {
@@ -616,7 +570,72 @@ mod tests {
     }
 
     #[test]
-    fn test_uploads_are_signed_and_logs_fit_the_relay_limit() {
+    fn test_feedback_always_fits_the_relay_limit() {
+        let relay = RelayManager::new("node".into(), "http://x".into(), flume::unbounded().0).0;
+        for unit in [
+            "a",
+            "é",
+            "😀",
+            "\"",
+            "\\",
+            "\n",
+            "\r\t",
+            "\u{8}\u{c}",
+            "\u{0}\u{1f}",
+        ] {
+            let long = unit.repeat(100_000);
+
+            // Long logs are cut from the end, and never at the cost of the user's text.
+            let body = relay.feedback_body("my \"text\"", &long);
+            let size = body.to_string().len();
+            assert!(
+                size <= 64 << 10 && size > (64 << 10) - 16,
+                "{unit:?}: {size}"
+            );
+            assert_eq!(body["content"], "my \"text\"");
+            assert!(long.starts_with(body["logs"].as_str().unwrap()));
+
+            // Long text pushes the logs out.
+            let body = relay.feedback_body(&long, &long);
+            let size = body.to_string().len();
+            assert!(
+                size <= 64 << 10 && size > (64 << 10) - 16,
+                "{unit:?}: {size}"
+            );
+            let content = body["content"].as_str().unwrap();
+            assert!(!content.is_empty() && long.starts_with(content));
+        }
+    }
+
+    #[test]
+    fn test_trailing_slash_in_relay_url_is_ignored() {
+        let server = MockServer::start();
+        let url = format!(" {}// ", server.base_url());
+        let relay = RelayManager::new("node".into(), url, flume::unbounded().0).0;
+        let ok = |path: &'static str, body: &'static str| {
+            server.mock(|when, then| {
+                when.path(path);
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(body);
+            })
+        };
+        let mocks = [
+            ok("/v1/register", ""),
+            ok("/v1/revoke", ""),
+            ok("/v1/feedback", ""),
+            ok("/v1/telemetry", ""),
+        ];
+
+        relay.register().unwrap();
+        relay.revoke_device("other".into()).unwrap();
+        relay.send_feedback("hello", "").unwrap();
+        relay.send_telemetry("{}").unwrap();
+        mocks.iter().for_each(|mock| mock.assert());
+    }
+
+    #[test]
+    fn test_uploads_are_signed() {
         let server = MockServer::start();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::init(dir.path()).unwrap());
@@ -625,7 +644,6 @@ mod tests {
             .0
             .with_identity(&key, store);
 
-        let logs = "é".repeat(100_000);
         let feedback = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/feedback")
@@ -634,7 +652,7 @@ mod tests {
                 .json_body(serde_json::json!({
                     "device_uuid": node_id,
                     "content": "hi",
-                    "logs": "é".repeat(MAX_LOG_BYTES / 2),
+                    "logs": "log",
                 }));
             then.status(200);
         });
@@ -646,10 +664,107 @@ mod tests {
             then.status(200);
         });
 
-        relay.send_feedback("hi", &logs).unwrap();
+        relay.send_feedback("hi", "log").unwrap();
         relay.send_telemetry("{}").unwrap();
 
         feedback.assert();
         telemetry.assert();
+    }
+
+    /// How `call` fails when a server answers 403 with `body`, and whether it locks the device out.
+    fn refused(
+        body: &str,
+        call: impl FnOnce(&RelayManager) -> Result<()>,
+    ) -> (String, Vec<IpcMessage>) {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.any_request();
+            then.status(403).body(body);
+        });
+        let (tx, rx) = flume::unbounded();
+        let relay = RelayManager::new("me".into(), server.base_url(), tx).0;
+        (
+            call(&relay).unwrap_err().to_string(),
+            rx.try_iter().collect(),
+        )
+    }
+
+    fn is_lock_out(message: &IpcMessage) -> bool {
+        matches!(message, IpcMessage::RevokeDevice { uuid } if uuid == "me")
+    }
+
+    const OTHER_403_BODIES: [&str; 4] = [
+        "",
+        "not approved by that device\n",
+        "<html>Your access was revoked</html>",
+        // Too long to be read in full.
+        "revoked                                                                 !",
+    ];
+
+    #[test]
+    fn test_only_the_relays_own_403_locks_the_device_out() {
+        for body in OTHER_403_BODIES {
+            let (error, sent) = refused(body, RelayManager::register);
+            assert!(sent.is_empty(), "{body:?}: {sent:?}");
+            assert!(error.contains("403"), "{error}");
+        }
+        let (_, sent) = refused("revoked\n", RelayManager::register);
+        assert!(sent.len() == 1 && is_lock_out(&sent[0]), "{sent:?}");
+    }
+
+    /// What the signaling loop reports when the first registration works and everything
+    /// after it is a 403 whose `body` arrives after the headers.
+    fn refused_signaling(body: &'static str) -> Vec<IpcMessage> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while stream.read_line(&mut line).unwrap() > 2 {
+                    let header = line.to_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let (status, body) = match i {
+                    0 => ("201 Created", ""),
+                    _ => ("403 Forbidden", body),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.get_mut().write_all(head.as_bytes()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                // The WebSocket client may have hung up already.
+                let _ = stream.get_mut().write_all(body.as_bytes());
+            }
+        });
+
+        let (tx, rx) = flume::unbounded();
+        let (relay, outgoing_rx) = RelayManager::new("me".into(), url, tx);
+        relay.start_signaling_loop(outgoing_rx);
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(IpcMessage::RelayStatus { .. })) {
+            seen.push(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+        }
+        seen
+    }
+
+    #[test]
+    fn test_refused_signaling_locks_out_only_a_revoked_device() {
+        for body in OTHER_403_BODIES {
+            let seen = refused_signaling(body);
+            assert!(
+                matches!(&seen[..], [IpcMessage::RelayStatus { connected: false, error: Some(e) }] if e.contains("403")),
+                "{body:?}: {seen:?}"
+            );
+        }
+        let seen = refused_signaling("revoked\n");
+        assert!(seen.len() == 2 && is_lock_out(&seen[0]), "{seen:?}");
     }
 }

@@ -92,6 +92,10 @@ cargo run --features=uniffi/cli --bin uniffi-bindgen generate \
 cd android
 ./gradlew installDebug
 ```
+APKs from earlier releases were signed with a debug key: uninstall them before you install a newer release.
+
+### Releasing
+Push a tag like `v1.2.3`; Android's version code is derived from it. `release.yml` signs the APK with the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`, and builds in the relay address from the repository variable `CDUS_RELAY_URL`. Keep a backup of the keystore: without it, installed apps cannot be updated.
 
 ---
 

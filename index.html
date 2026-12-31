@@ -323,11 +323,21 @@
 
           <div class="settings-group">
             <div class="setting-row">
+              <label for="link-previews">Link Previews</label>
+              <input type="checkbox" id="link-previews" />
+            </div>
+            <p class="setting-hint">
+              Opens every link you copy in the background to get its title and icon. This can use up one-time login or reset links. Applies to this device only.
+            </p>
+          </div>
+
+          <div class="settings-group">
+            <div class="setting-row">
               <label for="telemetry-opt-in">Opt-in Telemetry</label>
               <input type="checkbox" id="telemetry-opt-in" />
             </div>
             <p class="setting-hint">
-              Help us improve by sending anonymous crash and usage reports.
+              Help us improve by sending crash and usage reports with your device ID.
             </p>
           </div>
 
@@ -591,7 +601,7 @@
   <div id="feedback-modal" class="modal hidden">
     <div class="modal-content feedback-modal-content">
       <h3>Send Feedback</h3>
-      <p style="margin-bottom: 20px; font-size: 0.9rem; color: #666;">Help us improve CDUS! Share your experience or report a bug.</p>
+      <p style="margin-bottom: 20px; font-size: 0.9rem; color: #666;">Help us improve CDUS! Share your experience or report a bug. Feedback is sent with your device ID.</p>
       
       <div class="feedback-form-group" style="width: 100%; margin-bottom: 15px;">
         <textarea id="feedback-text" placeholder="Tell us what happened or what you'd like to see... (min 5 characters)" rows="4" style="width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 6px; box-sizing: border-box; resize: vertical;" required></textarea>
@@ -599,7 +609,7 @@
       
       <div class="feedback-form-group checkbox-row" style="display: flex; align-items: center; gap: 8px; width: 100%; margin-bottom: 20px; justify-content: flex-start;">
         <input type="checkbox" id="feedback-attach-logs" checked style="margin: 0;" />
-        <label for="feedback-attach-logs" style="font-size: 0.85rem; color: #555; cursor: pointer;">Attach anonymized application logs</label>
+        <label for="feedback-attach-logs" style="font-size: 0.85rem; color: #555; cursor: pointer;">Attach recent activity logs (can include device and file names)</label>
       </div>
 
       <p id="feedback-status" class="setting-hint hidden" style="margin-bottom: 15px; font-size: 0.85rem;"></p>

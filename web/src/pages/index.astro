@@ -232,7 +232,7 @@ Clipboard latency: 14 ms (p99)</code></pre>
           <span class="step-label">3. Transport</span>
           <h3>Direct LAN sockets with zero-knowledge relay fallback</h3>
           <p>
-            Whenever possible, devices stream directly across local Wi-Fi or Ethernet at native NIC speeds. But if you connect through a mobile hotspot or hotel Wi-Fi with client isolation enabled, CDUS falls back to an open-source TURN relay.
+            Whenever possible, devices stream directly across local Wi-Fi or Ethernet at native NIC speeds. But if you connect through a mobile hotspot or hotel Wi-Fi with client isolation enabled, CDUS sends your clipboard, notes and notifications through an open-source relay instead. Files need a direct connection.
           </p>
           <p>
             The relay forwards encrypted Noise packets blindly without holding private keys. Every 1 MB chunk is tree-hashed with <strong>BLAKE3</strong>. If your laptop drops off the network, the transfer resumes instantly from the exact missing chunk upon reconnection.
@@ -304,7 +304,7 @@ Transfer completed in 6.4s without full retransmission.</code></pre>
             </tr>
             <tr>
               <td class="feature-col">NAT / Firewall Fallback</td>
-              <td class="highlight check">Encrypted TURN Relay</td>
+              <td class="highlight check">Encrypted Relay</td>
               <td class="cross">Fails outside LAN/BT</td>
               <td class="cross">Fails if LAN blocked</td>
               <td class="cross">Fails if LAN blocked</td>

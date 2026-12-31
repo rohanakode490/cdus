@@ -77,14 +77,22 @@ impl FileStream for TestHarnessStream {
 
     fn read_message(&mut self) -> Result<FileMessage> {
         if self.is_dropped.load(Ordering::SeqCst) {
-            return Err(anyhow!("Connection dropped"));
+            // What arrived before the drop can still be read.
+            return self
+                .rx
+                .try_recv()
+                .map_err(|_| anyhow!("Connection dropped"));
         }
         self.rx.recv().map_err(|_| anyhow!("Stream closed"))
     }
 
     fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage> {
         if self.is_dropped.load(Ordering::SeqCst) {
-            return Err(anyhow!("Connection dropped"));
+            // What arrived before the drop can still be read.
+            return self
+                .rx
+                .try_recv()
+                .map_err(|_| anyhow!("Connection dropped"));
         }
         self.rx
             .recv_timeout(timeout)

@@ -239,6 +239,44 @@ describe("Frontend UI Contracts & Template Integrity", () => {
     });
   });
 
+  describe("Privacy contracts", () => {
+    it("keeps link previews off by default and on this device only", () => {
+      expect(indexContent).toContain('<input type="checkbox" id="link-previews" />');
+      expect(mainTsContent).toContain('invoke("get_state", { key: "link_previews" })');
+      expect(mainTsContent).toContain('invoke("set_state", { key: "link_previews"');
+      expect(mainTsContent).not.toContain('invoke("update_setting", { key: "link_previews"');
+    });
+
+    it("answers only the pairing that is on screen", () => {
+      const answers = [...mainTsContent.matchAll(/invoke\("confirm_pairing", (.*)\);/g)].map((m) => m[1]);
+      expect(answers.length).toBe(2);
+      for (const answer of answers) expect(answer).toContain("nodeId: currentPairingDevice");
+    });
+
+    it("keeps clipboard text out of the audit log", () => {
+      expect(mainTsContent).not.toMatch(/addAuditLog\("sync",.*item\.text/);
+    });
+
+    it("does not log note, notification, setting or QR contents", () => {
+      expect(mainTsContent).not.toMatch(
+        /console\.\w+\(.*(note-updated|notification-mirrored|setting-changed).*event\.payload\)/
+      );
+      expect(mainTsContent).not.toMatch(/console\.\w+\(.*decodedText/);
+    });
+
+    it("does not claim that feedback arrived or that reports are anonymous", () => {
+      expect(mainTsContent).not.toContain("submitted successfully");
+      expect(indexContent).not.toContain("anonym");
+    });
+  });
+
+  it("calls only commands that the Tauri backend registers", () => {
+    const backend = readFileSync(resolve(rootDir, "src-tauri/src/lib.rs"), "utf-8");
+    const registered = backend.match(/generate_handler!\[([^\]]*)\]/)![1].split(",").map((c) => c.trim());
+    const called = [...mainTsContent.matchAll(/invoke(?:<[^(]*>)?\("(\w+)"/g)].map((m) => m[1]);
+    expect(called.filter((c) => !registered.includes(c))).toEqual([]);
+  });
+
   // ==========================================================================
   // Mission 23: Collaborative Notes & CRDT Sync
   // ==========================================================================

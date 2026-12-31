@@ -672,7 +672,7 @@ internal interface UniffiCallbackInterfaceFileTransferListenerMethod4 : com.sun.
     fun callback(`uniffiHandle`: Long,`transferId`: RustBuffer.ByValue,`destPath`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceFileTransferListenerMethod5 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`transferId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`transferId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`paused`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceFileTransferListenerMethod6 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`nodeId`: RustBuffer.ByValue,`transferId`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
@@ -701,6 +701,12 @@ internal interface UniffiCallbackInterfaceFileTransferListenerMethod13 : com.sun
 internal interface UniffiCallbackInterfaceFileTransferListenerMethod14 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`connected`: Byte,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceFileTransferListenerMethod15 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`key`: RustBuffer.ByValue,`value`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceFileTransferListenerMethod16 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceNoteListenerMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`note`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -726,7 +732,7 @@ internal open class UniffiVTableCallbackInterfaceClipboardListener(
     }
 
 }
-@Structure.FieldOrder("onIncomingRequest", "onIncomingTransferStarted", "onOutgoingTransferStarted", "onTransferProgress", "onTransferComplete", "onTransferError", "onPeerAccepted", "onPeerRejected", "onPeerDisconnected", "onPeerConnected", "onPairingResult", "onAlreadyPaired", "onStalePairing", "onTransferStateChanged", "onRelayStatusChanged", "uniffiFree")
+@Structure.FieldOrder("onIncomingRequest", "onIncomingTransferStarted", "onOutgoingTransferStarted", "onTransferProgress", "onTransferComplete", "onTransferError", "onPeerAccepted", "onPeerRejected", "onPeerDisconnected", "onPeerConnected", "onPairingResult", "onAlreadyPaired", "onStalePairing", "onTransferStateChanged", "onRelayStatusChanged", "onSettingChanged", "onLocalDeviceRevoked", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceFileTransferListener(
     @JvmField internal var `onIncomingRequest`: UniffiCallbackInterfaceFileTransferListenerMethod0? = null,
     @JvmField internal var `onIncomingTransferStarted`: UniffiCallbackInterfaceFileTransferListenerMethod1? = null,
@@ -743,6 +749,8 @@ internal open class UniffiVTableCallbackInterfaceFileTransferListener(
     @JvmField internal var `onStalePairing`: UniffiCallbackInterfaceFileTransferListenerMethod12? = null,
     @JvmField internal var `onTransferStateChanged`: UniffiCallbackInterfaceFileTransferListenerMethod13? = null,
     @JvmField internal var `onRelayStatusChanged`: UniffiCallbackInterfaceFileTransferListenerMethod14? = null,
+    @JvmField internal var `onSettingChanged`: UniffiCallbackInterfaceFileTransferListenerMethod15? = null,
+    @JvmField internal var `onLocalDeviceRevoked`: UniffiCallbackInterfaceFileTransferListenerMethod16? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
@@ -761,8 +769,10 @@ internal open class UniffiVTableCallbackInterfaceFileTransferListener(
         `onStalePairing`: UniffiCallbackInterfaceFileTransferListenerMethod12? = null,
         `onTransferStateChanged`: UniffiCallbackInterfaceFileTransferListenerMethod13? = null,
         `onRelayStatusChanged`: UniffiCallbackInterfaceFileTransferListenerMethod14? = null,
+        `onSettingChanged`: UniffiCallbackInterfaceFileTransferListenerMethod15? = null,
+        `onLocalDeviceRevoked`: UniffiCallbackInterfaceFileTransferListenerMethod16? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceFileTransferListener(`onIncomingRequest`,`onIncomingTransferStarted`,`onOutgoingTransferStarted`,`onTransferProgress`,`onTransferComplete`,`onTransferError`,`onPeerAccepted`,`onPeerRejected`,`onPeerDisconnected`,`onPeerConnected`,`onPairingResult`,`onAlreadyPaired`,`onStalePairing`,`onTransferStateChanged`,`onRelayStatusChanged`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceFileTransferListener(`onIncomingRequest`,`onIncomingTransferStarted`,`onOutgoingTransferStarted`,`onTransferProgress`,`onTransferComplete`,`onTransferError`,`onPeerAccepted`,`onPeerRejected`,`onPeerDisconnected`,`onPeerConnected`,`onPairingResult`,`onAlreadyPaired`,`onStalePairing`,`onTransferStateChanged`,`onRelayStatusChanged`,`onSettingChanged`,`onLocalDeviceRevoked`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceFileTransferListener) {
         `onIncomingRequest` = other.`onIncomingRequest`
@@ -780,6 +790,8 @@ internal open class UniffiVTableCallbackInterfaceFileTransferListener(
         `onStalePairing` = other.`onStalePairing`
         `onTransferStateChanged` = other.`onTransferStateChanged`
         `onRelayStatusChanged` = other.`onRelayStatusChanged`
+        `onSettingChanged` = other.`onSettingChanged`
+        `onLocalDeviceRevoked` = other.`onLocalDeviceRevoked`
         `uniffiFree` = other.`uniffiFree`
     }
 
@@ -819,6 +831,8 @@ internal open class UniffiVTableCallbackInterfaceNotificationListener(
     }
 
 }
+
+
 
 
 
@@ -1057,7 +1071,7 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_cdus_ffi_fn_func_clear_finished_transfers(uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_cdus_ffi_fn_func_confirm_pairing(`accepted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_cdus_ffi_fn_func_confirm_pairing(`nodeId`: RustBuffer.ByValue,`accepted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_cdus_ffi_fn_func_connect_relay(uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1116,7 +1130,7 @@ internal interface UniffiLib : Library {
     fun uniffi_cdus_ffi_fn_func_save_clipboard_local(`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_cdus_ffi_fn_func_save_note(`docId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
+    ): Unit
     fun uniffi_cdus_ffi_fn_func_search(`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_cdus_ffi_fn_func_send_file(`nodeId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1407,6 +1421,10 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_cdus_ffi_checksum_method_filetransferlistener_on_relay_status_changed(
     ): Short
+    fun uniffi_cdus_ffi_checksum_method_filetransferlistener_on_setting_changed(
+    ): Short
+    fun uniffi_cdus_ffi_checksum_method_filetransferlistener_on_local_device_revoked(
+    ): Short
     fun uniffi_cdus_ffi_checksum_method_notelistener_on_note_updated(
     ): Short
     fun uniffi_cdus_ffi_checksum_method_notelistener_on_note_deleted(
@@ -1457,7 +1475,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_cdus_ffi_checksum_func_clear_finished_transfers() != 35096.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cdus_ffi_checksum_func_confirm_pairing() != 36292.toShort()) {
+    if (lib.uniffi_cdus_ffi_checksum_func_confirm_pairing() != 58445.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_func_connect_relay() != 23245.toShort()) {
@@ -1511,7 +1529,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_cdus_ffi_checksum_func_get_telemetry_opt_in() != 16765.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cdus_ffi_checksum_func_init_core() != 61803.toShort()) {
+    if (lib.uniffi_cdus_ffi_checksum_func_init_core() != 37864.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_func_init_logging() != 7289.toShort()) {
@@ -1541,10 +1559,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_cdus_ffi_checksum_func_revoke_device() != 22702.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cdus_ffi_checksum_func_save_clipboard_local() != 13978.toShort()) {
+    if (lib.uniffi_cdus_ffi_checksum_func_save_clipboard_local() != 33603.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cdus_ffi_checksum_func_save_note() != 47725.toShort()) {
+    if (lib.uniffi_cdus_ffi_checksum_func_save_note() != 41989.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_func_search() != 35355.toShort()) {
@@ -1616,7 +1634,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_transfer_complete() != 56007.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_transfer_error() != 3487.toShort()) {
+    if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_transfer_error() != 26369.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_peer_accepted() != 33379.toShort()) {
@@ -1644,6 +1662,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_relay_status_changed() != 14396.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_setting_changed() != 58572.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_cdus_ffi_checksum_method_filetransferlistener_on_local_device_revoked() != 30175.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cdus_ffi_checksum_method_notelistener_on_note_updated() != 49983.toShort()) {
@@ -2312,7 +2336,8 @@ data class PairingStatus (
     var `pin`: kotlin.String, 
     var `remoteLabel`: kotlin.String, 
     var `isInitiator`: kotlin.Boolean, 
-    var `silent`: kotlin.Boolean
+    var `silent`: kotlin.Boolean, 
+    var `nodeId`: kotlin.String
 ) {
     
     companion object
@@ -2329,6 +2354,7 @@ public object FfiConverterTypePairingStatus: FfiConverterRustBuffer<PairingStatu
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -2337,7 +2363,8 @@ public object FfiConverterTypePairingStatus: FfiConverterRustBuffer<PairingStatu
             FfiConverterString.allocationSize(value.`pin`) +
             FfiConverterString.allocationSize(value.`remoteLabel`) +
             FfiConverterBoolean.allocationSize(value.`isInitiator`) +
-            FfiConverterBoolean.allocationSize(value.`silent`)
+            FfiConverterBoolean.allocationSize(value.`silent`) +
+            FfiConverterString.allocationSize(value.`nodeId`)
     )
 
     override fun write(value: PairingStatus, buf: ByteBuffer) {
@@ -2346,6 +2373,7 @@ public object FfiConverterTypePairingStatus: FfiConverterRustBuffer<PairingStatu
             FfiConverterString.write(value.`remoteLabel`, buf)
             FfiConverterBoolean.write(value.`isInitiator`, buf)
             FfiConverterBoolean.write(value.`silent`, buf)
+            FfiConverterString.write(value.`nodeId`, buf)
     }
 }
 
@@ -2450,7 +2478,10 @@ public interface FileTransferListener {
     
     fun `onTransferComplete`(`transferId`: kotlin.String, `destPath`: kotlin.String)
     
-    fun `onTransferError`(`transferId`: kotlin.String, `error`: kotlin.String)
+    /**
+     * `paused`: the transfer can be resumed.
+     */
+    fun `onTransferError`(`transferId`: kotlin.String, `error`: kotlin.String, `paused`: kotlin.Boolean)
     
     fun `onPeerAccepted`(`nodeId`: kotlin.String, `transferId`: kotlin.String)
     
@@ -2469,6 +2500,13 @@ public interface FileTransferListener {
     fun `onTransferStateChanged`(`transferId`: kotlin.String, `state`: kotlin.String)
     
     fun `onRelayStatusChanged`(`connected`: kotlin.Boolean, `error`: kotlin.String?)
+    
+    fun `onSettingChanged`(`key`: kotlin.String, `value`: kotlin.String)
+    
+    /**
+     * This device was revoked: it has no paired devices any more.
+     */
+    fun `onLocalDeviceRevoked`()
     
     companion object
 }
@@ -2548,12 +2586,13 @@ internal object uniffiCallbackInterfaceFileTransferListener {
         }
     }
     internal object `onTransferError`: UniffiCallbackInterfaceFileTransferListenerMethod5 {
-        override fun callback(`uniffiHandle`: Long,`transferId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`transferId`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`paused`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeFileTransferListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`onTransferError`(
                     FfiConverterString.lift(`transferId`),
                     FfiConverterString.lift(`error`),
+                    FfiConverterBoolean.lift(`paused`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -2677,6 +2716,30 @@ internal object uniffiCallbackInterfaceFileTransferListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
+    internal object `onSettingChanged`: UniffiCallbackInterfaceFileTransferListenerMethod15 {
+        override fun callback(`uniffiHandle`: Long,`key`: RustBuffer.ByValue,`value`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeFileTransferListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onSettingChanged`(
+                    FfiConverterString.lift(`key`),
+                    FfiConverterString.lift(`value`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onLocalDeviceRevoked`: UniffiCallbackInterfaceFileTransferListenerMethod16 {
+        override fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeFileTransferListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onLocalDeviceRevoked`(
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
 
     internal object uniffiFree: UniffiCallbackInterfaceFree {
         override fun callback(handle: Long) {
@@ -2700,6 +2763,8 @@ internal object uniffiCallbackInterfaceFileTransferListener {
         `onStalePairing`,
         `onTransferStateChanged`,
         `onRelayStatusChanged`,
+        `onSettingChanged`,
+        `onLocalDeviceRevoked`,
         uniffiFree,
     )
 
@@ -3256,11 +3321,11 @@ public object FfiConverterSequenceTypePairedDevice: FfiConverterRustBuffer<List<
 }
     
     
- fun `confirmPairing`(`accepted`: kotlin.Boolean)
+ fun `confirmPairing`(`nodeId`: kotlin.String, `accepted`: kotlin.Boolean)
         = 
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_cdus_ffi_fn_func_confirm_pairing(
-        FfiConverterBoolean.lower(`accepted`),_status)
+        FfiConverterString.lower(`nodeId`),FfiConverterBoolean.lower(`accepted`),_status)
 }
     
     
@@ -3412,7 +3477,11 @@ public object FfiConverterSequenceTypePairedDevice: FfiConverterRustBuffer<List<
     )
     }
     
- fun `initCore`(`dataDir`: kotlin.String, `deviceName`: kotlin.String): kotlin.String {
+
+        /**
+         * Starts the core. It runs until the process ends, so later calls only return its identity:
+         * Android may restart the service that calls this.
+         */ fun `initCore`(`dataDir`: kotlin.String, `deviceName`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_cdus_ffi_fn_func_init_core(
@@ -3495,7 +3564,10 @@ public object FfiConverterSequenceTypePairedDevice: FfiConverterRustBuffer<List<
 }
     
     
- fun `saveClipboardLocal`(`content`: kotlin.String)
+
+        /**
+         * Peers never get this, so it does not count as the last synced clipboard either.
+         */ fun `saveClipboardLocal`(`content`: kotlin.String)
         = 
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_cdus_ffi_fn_func_save_clipboard_local(
@@ -3503,14 +3575,13 @@ public object FfiConverterSequenceTypePairedDevice: FfiConverterRustBuffer<List<
 }
     
     
- fun `saveNote`(`docId`: kotlin.String, `title`: kotlin.String, `content`: kotlin.String): FfiNote {
-            return FfiConverterTypeFfiNote.lift(
+ fun `saveNote`(`docId`: kotlin.String, `title`: kotlin.String, `content`: kotlin.String)
+        = 
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_cdus_ffi_fn_func_save_note(
         FfiConverterString.lower(`docId`),FfiConverterString.lower(`title`),FfiConverterString.lower(`content`),_status)
 }
-    )
-    }
+    
     
  fun `search`(`query`: kotlin.String): List<FfiSearchResult> {
             return FfiConverterSequenceTypeFfiSearchResult.lift(

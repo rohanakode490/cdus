@@ -462,12 +462,13 @@ fn manual_pair(ip: String, port: u16) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn confirm_pairing(accepted: bool) -> Result<String, String> {
-    send_ipc_log_response(IpcMessage::ConfirmPairing(accepted))
+fn confirm_pairing(node_id: String, accepted: bool) -> Result<String, String> {
+    send_ipc_log_response(IpcMessage::ConfirmPairing { node_id, accepted })
 }
 
 #[tauri::command]
-fn get_pairing_status() -> Result<(Option<String>, bool, bool, String, bool), String> {
+#[allow(clippy::type_complexity)]
+fn get_pairing_status() -> Result<(Option<String>, bool, bool, String, bool, String), String> {
     let msg = IpcMessage::GetPairingStatus;
     match send_ipc_message(msg)? {
         IpcMessage::PairingStatusResponse {
@@ -476,7 +477,8 @@ fn get_pairing_status() -> Result<(Option<String>, bool, bool, String, bool), St
             is_initiator,
             remote_label,
             silent,
-        } => Ok((pin, active, is_initiator, remote_label, silent)),
+            node_id,
+        } => Ok((pin, active, is_initiator, remote_label, silent, node_id)),
         _ => Err("Unexpected response from agent".to_string()),
     }
 }
@@ -526,6 +528,11 @@ fn cancel_file_transfer(transfer_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn resume_file_transfer(transfer_id: String) -> Result<String, String> {
+    send_ipc_log_response(IpcMessage::ResumeFileTransfer { transfer_id })
+}
+
+#[tauri::command]
 fn get_file_transfer_history(limit: u32) -> Result<Vec<cdus_common::FileTransferRecord>, String> {
     let msg = IpcMessage::GetFileTransferHistory { limit };
     match send_ipc_message(msg)? {
@@ -572,10 +579,18 @@ fn read_text_preview(file_path: String) -> Result<String, String> {
         return Ok("Empty file".to_string());
     }
 
-    match String::from_utf8(buffer[..bytes_read].to_vec()) {
+    buffer.truncate(bytes_read);
+    // The read can end inside a character, which does not make the file binary.
+    if let Err(e) = std::str::from_utf8(&buffer) {
+        if e.error_len().is_none() {
+            buffer.truncate(e.valid_up_to());
+        }
+    }
+
+    match String::from_utf8(buffer) {
         Ok(text) => {
             let mut preview = text;
-            if preview.len() >= 500 {
+            if bytes_read >= 500 {
                 preview.push_str("...");
             }
             Ok(preview)
@@ -718,8 +733,9 @@ fn update_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
                     }
                 }
             }
-            if display_text.len() > 30 {
-                display_text = format!("{}...", &display_text[..30]);
+            if let Some((end, _)) = display_text.char_indices().nth(30) {
+                display_text.truncate(end);
+                display_text.push_str("...");
             }
             let history_i = MenuItem::with_id(
                 app,
@@ -1093,6 +1109,7 @@ pub fn run() {
             accept_file_transfer,
             reject_file_transfer,
             cancel_file_transfer,
+            resume_file_transfer,
             get_file_transfer_history,
             clear_finished_transfers,
             delete_file_transfer,

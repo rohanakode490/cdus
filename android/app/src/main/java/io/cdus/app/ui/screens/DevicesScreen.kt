@@ -97,6 +97,7 @@ fun DevicesScreen() {
     var discoveredDevices by remember { mutableStateOf<List<DiscoveredDevice>>(emptyList()) }
     var pairedDevices by remember { mutableStateOf<List<PairedDevice>>(emptyList()) }
     var pairingStatus by remember { mutableStateOf<PairingStatus?>(null) }
+    var isRevoked by remember { mutableStateOf(false) }
     var isDeveloperMode by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
     var showScannerDialog by remember { mutableStateOf(false) }
@@ -186,6 +187,7 @@ fun DevicesScreen() {
                 pairingStatus = getPairingStatus()
                 val devices = getPairedDevices()
                 pairedDevices = devices
+                isRevoked = uniffi.cdus_ffi.isLocalDeviceRevoked()
                 isDeveloperMode = sharedPref.getBoolean("developer_mode", false)
                 io.cdus.app.data.DeviceManager.updateLabels(devices)
                 errorMsg = null
@@ -212,12 +214,13 @@ fun DevicesScreen() {
         }
     }
 
-    if (pairingStatus != null && pairingStatus!!.active && !pairingStatus!!.silent) {
+    val shownPairing = pairingStatus
+    if (shownPairing != null && shownPairing.active && !shownPairing.silent) {
         PairingDialog(
-            status = pairingStatus!!,
+            status = shownPairing,
             onDismiss = { cancelPairing() },
-            onConfirm = { confirmPairing(true) },
-            onDecline = { confirmPairing(false) }
+            onConfirm = { confirmPairing(shownPairing.nodeId, true) },
+            onDecline = { confirmPairing(shownPairing.nodeId, false) }
         )
     }
 
@@ -579,22 +582,26 @@ fun DevicesScreen() {
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Default.Devices,
+                                        imageVector = if (isRevoked) Icons.Default.Warning else Icons.Default.Devices,
                                         contentDescription = null,
                                         modifier = Modifier.size(26.dp),
-                                        tint = MaterialTheme.colorScheme.primary
+                                        tint = if (isRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "No devices paired yet",
+                                text = if (isRevoked) "This device was revoked" else "No devices paired yet",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Install CDUS on your laptop or desktop and scan the pairing QR code to sync clipboard and files directly.",
+                                text = if (isRevoked) {
+                                    "One of your devices locked this one out. It no longer syncs, and its paired devices were removed."
+                                } else {
+                                    "Install CDUS on your laptop or desktop and scan the pairing QR code to sync clipboard and files directly."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -1002,7 +1009,7 @@ fun PairingDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
+            TextButton(onClick = onConfirm, enabled = status.pin.isNotEmpty()) {
                 Text("Confirm")
             }
         },

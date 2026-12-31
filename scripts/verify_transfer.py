@@ -107,8 +107,8 @@ def main():
             
             if s1["active"] and s2["active"]:
                 print(f"Pairing active! PIN: {s1['pin']}")
-                send_ipc(SOCKET1, {"ConfirmPairing": True})
-                send_ipc(SOCKET2, {"ConfirmPairing": True})
+                send_ipc(SOCKET1, {"ConfirmPairing": {"node_id": s1["node_id"], "accepted": True}})
+                send_ipc(SOCKET2, {"ConfirmPairing": {"node_id": s2["node_id"], "accepted": True}})
                 paired = True
                 break
             time.sleep(1)

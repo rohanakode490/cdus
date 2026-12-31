@@ -8,24 +8,18 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tracing::{debug, error, info};
 
 use cdus_agent::libp2p_manager::Libp2pManager;
 use cdus_agent::mdns::MdnsManager;
 use cdus_agent::pairing::{ActivePairingState, PairingManager, SyncManager};
-use cdus_agent::relay::RelayManager;
+use cdus_agent::relay::{RelayManager, DEFAULT_RELAY_URL};
 use cdus_agent::store::Store;
-use cdus_agent::turn_manager::TurnManager;
-use cdus_agent::{broadcast_event, daemon_loop, EVENT_BUS};
-use cdus_common::{IpcMessage, SyncMessage, TransportType};
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use cdus_agent::{
+    broadcast_event, daemon_loop, message_kind, now_ms, set_local_only, update_setting, EVENT_BUS,
+};
+use cdus_common::IpcMessage;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -50,7 +44,7 @@ struct Cli {
     #[arg(long, env = "CDUS_DOWNLOAD_DIR")]
     download_dir: Option<String>,
 
-    #[arg(long, default_value = "http://localhost:8080", env = "CDUS_RELAY_URL")]
+    #[arg(long, default_value = DEFAULT_RELAY_URL, env = "CDUS_RELAY_URL")]
     relay_url: String,
 }
 
@@ -60,6 +54,32 @@ enum Commands {
     Install,
     /// Uninstall the agent systemd user service
     Uninstall,
+}
+
+/// Deletes a transfer, and its file if this device received it: the file of an outgoing
+/// transfer is the user's own, and that of an unfinished one may never have been written.
+/// Returns whether the file is gone.
+fn delete_transfer_and_file(store: &Store, transfer_id: &str) -> anyhow::Result<bool> {
+    let mut file_deleted = false;
+    if let Some(transfer) = store.get_transfer(transfer_id)? {
+        if transfer.direction == "incoming" && transfer.status == "complete" {
+            match std::fs::remove_file(&transfer.file_path) {
+                Ok(()) => file_deleted = true,
+                Err(e) => error!("Failed to delete file of transfer {}: {}", transfer_id, e),
+            }
+        }
+    }
+    store.delete_transfer(transfer_id)?;
+    Ok(file_deleted)
+}
+
+/// The URL to fetch a preview for. That tells the site what was copied, so it is opt-in.
+fn preview_url<'a>(store: &Store, content: &'a str) -> Option<&'a str> {
+    let url = content.trim();
+    let is_url =
+        (url.starts_with("http://") || url.starts_with("https://")) && url::Url::parse(url).is_ok();
+    let enabled = matches!(store.get_state("link_previews"), Ok(Some(v)) if v == "true");
+    (is_url && enabled).then_some(url)
 }
 
 /// Large enough for a clipboard image, small enough to bound memory.
@@ -147,9 +167,6 @@ fn main() {
         }
     });
 
-    // Initialize Turn Manager
-    let turn_manager = Arc::new(TurnManager::new().expect("Failed to initialize TurnManager"));
-
     // Phase 5.3: Stale transfer cleanup
     if let Err(e) = cdus_agent::file_transfer::cleanup_stale_transfers(&store) {
         error!("Failed to cleanup stale transfers: {}", e);
@@ -226,7 +243,6 @@ fn main() {
         )
         .expect("Failed to initialize Libp2pManager"),
     );
-    let libp2p_sync_tx = libp2p_manager.get_sync_tx();
 
     // Initialize mDNS Manager
     let mdns = MdnsManager::new();
@@ -237,11 +253,6 @@ fn main() {
     mdns.start_discovery(tx.clone());
 
     let sync_manager = Arc::new(SyncManager::new());
-    sync_manager.add_peer(
-        "libp2p_broadcast".to_string(),
-        libp2p_sync_tx,
-        TransportType::P2p,
-    );
     let sync_manager_daemon = Arc::clone(&sync_manager);
 
     libp2p_manager.start(Arc::clone(&sync_manager));
@@ -256,7 +267,6 @@ fn main() {
         Arc::clone(&active_pairing),
         Arc::clone(&sync_manager),
         Arc::clone(&relay),
-        Arc::clone(&turn_manager),
         Arc::clone(&libp2p_manager),
     );
     let pm = Arc::new(pm);
@@ -370,8 +380,6 @@ fn main() {
                 let node_id_clone = node_id.clone();
                 let label_clone = label.clone();
                 let port = cli.port;
-                let transfer_manager_clone = Arc::clone(&transfer_manager);
-                let libp2p_manager_clone = Arc::clone(&libp2p_manager);
 
                 thread::spawn(move || {
                     'request: {
@@ -379,10 +387,9 @@ fn main() {
                             break 'request;
                         };
                         // Log the kind only: requests carry clipboard text and notes.
-                        let debug = format!("{:?}", msg);
-                        let kind = debug.split([' ', '(', '{']).next().unwrap_or_default();
+                        let kind = message_kind(&msg);
                         if matches!(
-                            kind,
+                            kind.as_str(),
                             "Ping" | "GetPairingStatus" | "GetPairedDevices" | "GetState"
                         ) {
                             debug!("IPC: Received {}", kind);
@@ -433,19 +440,7 @@ fn main() {
                                     let relay_upload = relay_ipc.clone();
 
                                     let logs_str = if attach_logs {
-                                        match store_clone.get_audit_logs(100) {
-                                            Ok(logs) => logs
-                                                .into_iter()
-                                                .map(|l| {
-                                                    format!(
-                                                        "[{}] {}: {}",
-                                                        l.timestamp, l.event_type, l.content
-                                                    )
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join("\n"),
-                                            Err(_) => "".to_string(),
-                                        }
+                                        store_clone.feedback_logs().unwrap_or_default()
                                     } else {
                                         "".to_string()
                                     };
@@ -656,41 +651,17 @@ fn main() {
                                         "IPC: DeleteFilePermanently requested for ID: {}",
                                         transfer_id
                                     );
-                                    let mut file_deleted = false;
-                                    let mut file_path_str = String::new();
-                                    if let Ok(Some(transfer)) =
-                                        store_clone.get_transfer(&transfer_id)
-                                    {
-                                        file_path_str = transfer.file_path.clone();
-                                        let path = std::path::Path::new(&transfer.file_path);
-                                        if path.exists() {
-                                            if let Err(e) = std::fs::remove_file(path) {
-                                                error!(
-                                                    "Failed to delete physical file {:?}: {:?}",
-                                                    path, e
-                                                );
-                                            } else {
-                                                file_deleted = true;
-                                                info!(
-                                                    "Successfully deleted physical file {:?}",
-                                                    path
-                                                );
-                                            }
-                                        }
-                                    }
-
-                                    match store_clone.delete_transfer(&transfer_id) {
-                                        Ok(_) => {
+                                    match delete_transfer_and_file(&store_clone, &transfer_id) {
+                                        Ok(file_deleted) => {
                                             let msg = if file_deleted {
-                                                format!(
-                                                    "Transfer and physical file deleted: {}",
-                                                    file_path_str
-                                                )
+                                                "Transfer and physical file deleted"
                                             } else {
-                                                format!("Transfer deleted (physical file not found or failed to delete): {}", file_path_str)
+                                                "Transfer deleted, no file was deleted"
                                             };
-                                            let resp_bytes =
-                                                serde_json::to_vec(&IpcMessage::Log(msg)).unwrap();
+                                            let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
+                                                msg.to_string(),
+                                            ))
+                                            .unwrap();
                                             let _ = stream.write_all(&resp_bytes);
                                         }
                                         Err(e) => {
@@ -709,6 +680,7 @@ fn main() {
                                 IpcMessage::PairWithQr { payload } => {
                                     match pm_clone.parse_qr_payload(&payload) {
                                         Ok((node_id, secret, label, port, ips, key)) => {
+                                            sync_manager_ipc.clear_manual_disconnect(&node_id);
                                             if pm_clone.is_device_paired(&node_id) {
                                                 let _ = stream.write_all(
                                                     &serde_json::to_vec(&IpcMessage::Log(
@@ -834,6 +806,7 @@ fn main() {
                                     let _ = stream.write_all(&resp_bytes);
                                 }
                                 IpcMessage::PairWith { node_id } => {
+                                    sync_manager_ipc.clear_manual_disconnect(&node_id);
                                     let device_info = {
                                         let list = discovered_devices_clone.lock();
                                         let found_in_list = list
@@ -922,6 +895,7 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::PairWithRemote { uuid } => {
+                                    sync_manager_ipc.clear_manual_disconnect(&uuid);
                                     let pm_init = Arc::clone(&pm_clone);
                                     thread::spawn(move || {
                                         if pm_init.is_device_paired(&uuid) {
@@ -936,17 +910,14 @@ fn main() {
                                     .unwrap();
                                     let _ = stream.write_all(&resp_bytes);
                                 }
-                                IpcMessage::ConfirmPairing(accepted) => {
-                                    let ap = active_pairing_clone.lock();
-                                    if let Some(ref state) = *ap {
-                                        let mut res = state.confirmed.lock();
-                                        *res = Some(accepted);
-                                    }
-                                    let resp_bytes = serde_json::to_vec(&IpcMessage::Log(format!(
-                                        "Pairing result processed: {}",
-                                        accepted
-                                    )))
-                                    .unwrap();
+                                IpcMessage::ConfirmPairing { node_id, accepted } => {
+                                    let msg = if pm_clone.answer_pairing(&node_id, accepted) {
+                                        format!("Pairing result processed: {}", accepted)
+                                    } else {
+                                        "This pairing is no longer active".to_string()
+                                    };
+                                    let resp_bytes =
+                                        serde_json::to_vec(&IpcMessage::Log(msg)).unwrap();
                                     let _ = stream.write_all(&resp_bytes);
                                 }
                                 IpcMessage::SendFile { node_id, path } => {
@@ -988,13 +959,14 @@ fn main() {
                                     let ap = active_pairing_clone.lock();
                                     let resp = match *ap {
                                         Some(ref state) => {
-                                            let active = !state.is_reconnect;
+                                            let active = !state.is_reconnect && !state.is_over();
                                             IpcMessage::PairingStatusResponse {
                                                 pin: Some(state.pin.clone()),
                                                 active,
                                                 is_initiator: state.is_initiator,
                                                 remote_label: state.remote_label.clone(),
                                                 silent: state.silent,
+                                                node_id: state.remote_id.clone(),
                                             }
                                         }
                                         None => IpcMessage::PairingStatusResponse {
@@ -1003,6 +975,7 @@ fn main() {
                                             is_initiator: false,
                                             remote_label: String::new(),
                                             silent: false,
+                                            node_id: String::new(),
                                         },
                                     };
                                     let resp_bytes = serde_json::to_vec(&resp).unwrap();
@@ -1049,6 +1022,7 @@ fn main() {
                                 IpcMessage::UnpairDevice { node_id } => {
                                     match store_clone.remove_paired_device(&node_id) {
                                         Ok(_) => {
+                                            sync_manager_ipc.clear_manual_disconnect(&node_id);
                                             let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
                                                 "Device unpaired".to_string(),
                                             ))
@@ -1065,16 +1039,7 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::DisconnectDevice { node_id } => {
-                                    pm_clone.mark_manually_disconnected(&node_id);
-                                    if !sync_manager_ipc
-                                        .send_to_peer(&node_id, SyncMessage::Disconnect)
-                                    {
-                                        sync_manager_ipc.remove_peer(&node_id);
-                                    }
-                                    transfer_manager_clone.cancel_all_transfers_for_peer(&node_id);
-                                    if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                                        libp2p_manager_clone.disconnect_peer(peer_id);
-                                    }
+                                    pm_clone.disconnect_device(&node_id);
                                     broadcast_event(IpcMessage::PeerDisconnected {
                                         node_id: node_id.clone(),
                                     });
@@ -1129,48 +1094,29 @@ fn main() {
                                         }
                                     }
                                 }
-                                IpcMessage::ToggleLocalOnly { id, local_only } => match store_clone
-                                    .set_local_only(id, local_only)
-                                {
-                                    Ok(_) => {
-                                        if !local_only {
-                                            if let Ok(Some(event)) = store_clone.get_event_by_id(id)
-                                            {
-                                                let timestamp = std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_millis()
-                                                    as u64;
-                                                let _ = store_clone.set_state(
-                                                    "last_sync_timestamp",
-                                                    &timestamp.to_string(),
-                                                );
-                                                let _ = store_clone.set_state(
-                                                    "last_clipboard_content",
-                                                    &event.content,
-                                                );
-                                                sync_manager_ipc.broadcast(
-                                                    SyncMessage::ClipboardUpdate {
-                                                        content: event.content,
-                                                        timestamp,
-                                                    },
-                                                );
-                                            }
+                                IpcMessage::ToggleLocalOnly { id, local_only } => {
+                                    match set_local_only(
+                                        &store_clone,
+                                        &sync_manager_ipc,
+                                        id,
+                                        local_only,
+                                    ) {
+                                        Ok(_) => {
+                                            let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
+                                                "Clipboard local_only toggled".to_string(),
+                                            ))
+                                            .unwrap();
+                                            let _ = stream.write_all(&resp_bytes);
                                         }
-                                        let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
-                                            "Clipboard local_only toggled".to_string(),
-                                        ))
-                                        .unwrap();
-                                        let _ = stream.write_all(&resp_bytes);
+                                        Err(e) => {
+                                            let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
+                                                format!("Error toggling local_only: {}", e),
+                                            ))
+                                            .unwrap();
+                                            let _ = stream.write_all(&resp_bytes);
+                                        }
                                     }
-                                    Err(e) => {
-                                        let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
-                                            format!("Error toggling local_only: {}", e),
-                                        ))
-                                        .unwrap();
-                                        let _ = stream.write_all(&resp_bytes);
-                                    }
-                                },
+                                }
                                 IpcMessage::ClearHistory => match store_clone.clear_events() {
                                     Ok(_) => {
                                         let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
@@ -1203,22 +1149,6 @@ fn main() {
                                     }
                                 },
                                 IpcMessage::SetState { key, value } => {
-                                    // Also update and broadcast synchronized setting via LWW
-                                    let timestamp = now_ms();
-                                    let _ = store_clone.set_setting(&key, &value, timestamp);
-                                    sync_manager_ipc.broadcast(SyncMessage::SettingsUpdate {
-                                        settings: vec![cdus_common::SettingRecord {
-                                            key: key.clone(),
-                                            value: value.clone(),
-                                            timestamp,
-                                        }],
-                                    });
-                                    broadcast_event(IpcMessage::SettingChanged {
-                                        key: key.clone(),
-                                        value: value.clone(),
-                                        timestamp,
-                                    });
-
                                     match store_clone.set_state(&key, &value) {
                                         Ok(_) => {
                                             if key == "device_name" {
@@ -1244,33 +1174,15 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::UpdateSetting { key, value } => {
-                                    let timestamp = now_ms();
-                                    match store_clone.set_setting(&key, &value, timestamp) {
-                                        Ok(true) => {
-                                            sync_manager_ipc.broadcast(
-                                                SyncMessage::SettingsUpdate {
-                                                    settings: vec![cdus_common::SettingRecord {
-                                                        key: key.clone(),
-                                                        value: value.clone(),
-                                                        timestamp,
-                                                    }],
-                                                },
-                                            );
-                                            broadcast_event(IpcMessage::SettingChanged {
-                                                key,
-                                                value,
-                                                timestamp,
-                                            });
+                                    match update_setting(
+                                        &store_clone,
+                                        &sync_manager_ipc,
+                                        &key,
+                                        &value,
+                                    ) {
+                                        Ok(()) => {
                                             let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
                                                 "Setting updated successfully".to_string(),
-                                            ))
-                                            .unwrap();
-                                            let _ = stream.write_all(&resp_bytes);
-                                        }
-                                        Ok(false) => {
-                                            let resp_bytes = serde_json::to_vec(&IpcMessage::Log(
-                                                "Setting update ignored (outdated timestamp)"
-                                                    .to_string(),
                                             ))
                                             .unwrap();
                                             let _ = stream.write_all(&resp_bytes);
@@ -1543,15 +1455,10 @@ fn clipboard_watcher(
 
                             last_content_hash = text_hash;
 
-                            // Check if it is a URL
-                            let is_url = (current_content.trim().starts_with("http://")
-                                || current_content.trim().starts_with("https://"))
-                                && url::Url::parse(current_content.trim()).is_ok();
-
-                            if is_url {
-                                info!("URL clipboard change detected: {}", current_content);
+                            if let Some(url) = preview_url(&store, &current_content) {
+                                info!("URL clipboard change detected");
                                 let tx_clone = tx.clone();
-                                let url_str = current_content.trim().to_string();
+                                let url_str = url.to_string();
                                 thread::spawn(move || {
                                     let resolved =
                                         cdus_agent::utils::resolve_url_metadata(&url_str);
@@ -1849,6 +1756,19 @@ mod tests {
             Some(IpcMessage::SetClipboard { content: got, .. }) => assert_eq!(got, content),
             other => panic!("request was lost: {}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn links_are_only_looked_up_when_previews_are_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let link = " https://example.com/secret ";
+        assert_eq!(preview_url(&store, link), None);
+        store.set_state("link_previews", "false").unwrap();
+        assert_eq!(preview_url(&store, link), None);
+        store.set_state("link_previews", "true").unwrap();
+        assert_eq!(preview_url(&store, link), Some(link.trim()));
+        assert_eq!(preview_url(&store, "no link"), None);
     }
 
     #[test]

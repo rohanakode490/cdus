@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == Intent.ACTION_SEND) {
             if ("text/plain" == intent.type) {
                 intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
-                    Logger.i("Shared text received: $text")
+                    Logger.i("Shared text received")
                     // Pre-fill or broadcast directly
                     lifecycleScope.launch(Dispatchers.IO) {
                         uniffi.cdus_ffi.broadcastClipboard(text)

@@ -47,8 +47,9 @@ def test_resume():
     print("Pairing agents...")
     send_ipc("/tmp/cdus1.sock", {"PairWithIp": {"ip": "127.0.0.1", "port": 5201}})
     time.sleep(1)
-    send_ipc("/tmp/cdus1.sock", {"ConfirmPairing": True})
-    send_ipc("/tmp/cdus2.sock", {"ConfirmPairing": True})
+    for sock in ("/tmp/cdus1.sock", "/tmp/cdus2.sock"):
+        node_id = send_ipc(sock, "GetPairingStatus")["PairingStatusResponse"]["node_id"]
+        send_ipc(sock, {"ConfirmPairing": {"node_id": node_id, "accepted": True}})
     time.sleep(1)
 
     # Get Agent 2 Node ID
