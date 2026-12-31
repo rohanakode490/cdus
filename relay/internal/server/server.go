@@ -2,14 +2,9 @@ package server
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -90,7 +85,6 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/revoke", signed(s.handleRevoke))
 	mux.HandleFunc("POST /v1/pairing/token", signed(s.handleCreateToken))
 	mux.HandleFunc("GET /v1/signaling", signed(s.handleSignaling))
-	mux.HandleFunc("GET /v1/turn", signed(s.handleGetTurnCredentials))
 	mux.HandleFunc("GET /stats", s.handleStats)
 	mux.HandleFunc("POST /v1/feedback", signed(s.handleFeedback))
 	mux.HandleFunc("POST /v1/telemetry", signed(s.handleTelemetry))
@@ -272,55 +266,6 @@ func (s *Server) handleSignaling(w http.ResponseWriter, r *http.Request, signer 
 	}
 
 	s.hub.ServeWs(w, r, deviceUUID)
-}
-
-type turnResponse struct {
-	Username string   `json:"username"`
-	Password string   `json:"password"`
-	URLs     []string `json:"urls"`
-}
-
-func (s *Server) handleGetTurnCredentials(w http.ResponseWriter, r *http.Request, signer string) {
-	deviceUUID := r.URL.Query().Get("uuid")
-	if deviceUUID == "" {
-		http.Error(w, "missing uuid", http.StatusBadRequest)
-		return
-	}
-
-	if !s.authorize(w, r, signer, deviceUUID) {
-		return
-	}
-
-	// Coturn REST API authentication
-	// Username: <timestamp>:<username>
-	// Password: hmac-sha1(secret, username)
-
-	secret := os.Getenv("TURN_SECRET")
-	if secret == "" {
-		s.logger.Warn("TURN_SECRET is not set, so TURN is disabled")
-		http.Error(w, "TURN not configured", http.StatusServiceUnavailable)
-		return
-	}
-	turnURL := os.Getenv("TURN_URL")
-	if turnURL == "" {
-		turnURL = "turn:localhost:3478"
-	}
-
-	timestamp := time.Now().Add(24 * time.Hour).Unix()
-	username := fmt.Sprintf("%d:%s", timestamp, deviceUUID)
-
-	h := hmac.New(sha1.New, []byte(secret))
-	h.Write([]byte(username))
-	password := base64.StdEncoding.EncodeToString(h.Sum(nil))
-
-	resp := turnResponse{
-		Username: username,
-		Password: password,
-		URLs:     []string{turnURL},
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
 }
 
 type feedbackRequest struct {

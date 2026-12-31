@@ -16,7 +16,6 @@ use cdus_agent::mdns::MdnsManager;
 use cdus_agent::pairing::{ActivePairingState, PairingManager, SyncManager};
 use cdus_agent::relay::{RelayManager, DEFAULT_RELAY_URL};
 use cdus_agent::store::Store;
-use cdus_agent::turn_manager::TurnManager;
 use cdus_agent::{
     broadcast_event, daemon_loop, message_kind, now_ms, set_local_only, update_setting, EVENT_BUS,
 };
@@ -168,9 +167,6 @@ fn main() {
         }
     });
 
-    // Initialize Turn Manager
-    let turn_manager = Arc::new(TurnManager::new().expect("Failed to initialize TurnManager"));
-
     // Phase 5.3: Stale transfer cleanup
     if let Err(e) = cdus_agent::file_transfer::cleanup_stale_transfers(&store) {
         error!("Failed to cleanup stale transfers: {}", e);
@@ -271,7 +267,6 @@ fn main() {
         Arc::clone(&active_pairing),
         Arc::clone(&sync_manager),
         Arc::clone(&relay),
-        Arc::clone(&turn_manager),
         Arc::clone(&libp2p_manager),
     );
     let pm = Arc::new(pm);

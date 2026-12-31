@@ -4,7 +4,6 @@ use crate::libp2p_manager::Libp2pManager;
 use crate::pairing::{PairingManager, SyncManager};
 use crate::relay::RelayManager;
 use crate::store::Store;
-use crate::turn_manager::TurnManager;
 use crate::{daemon_loop, EVENT_BUS};
 use cdus_common::{IpcMessage, ProgressEvent, SyncMessage, TransportType};
 use flume::{Receiver, Sender};
@@ -49,7 +48,6 @@ fn engine() -> Engine {
         Arc::new(Mutex::new(None)),
         Arc::clone(&sync),
         Arc::new(relay),
-        Arc::new(TurnManager::new().unwrap()),
         Arc::clone(&lm),
     ));
     Engine {
@@ -463,15 +461,15 @@ fn a_peer_that_saves_the_pairing_late_still_gets_everything() {
 }
 
 #[test]
-fn a_revoked_peer_with_a_turn_session_is_told_over_libp2p() {
+fn a_revoked_peer_with_a_relay_session_is_told_over_libp2p() {
     let a = engine();
     let b = engine();
     a.store.add_paired_device(&b.id, "Friend", None).unwrap();
     let (libp2p, requests) = flume::unbounded();
     a.sync.attach_libp2p(Arc::clone(&a.store), libp2p);
     a.sync.set_libp2p_connected(b.lm.get_peer_id(), true);
-    let (turn, session) = flume::unbounded();
-    a.sync.add_peer(b.id.clone(), turn, TransportType::Relay);
+    let (relay, session) = flume::unbounded();
+    a.sync.add_peer(b.id.clone(), relay, TransportType::Relay);
 
     a.handle(vec![IpcMessage::RevokeDevice { uuid: b.id.clone() }]);
     assert!(matches!(

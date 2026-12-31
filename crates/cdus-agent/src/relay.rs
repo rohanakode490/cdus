@@ -28,13 +28,6 @@ pub struct SignalMessage {
     pub payload: String, // Base64 encoded from Go
 }
 
-#[derive(Deserialize, Debug, Clone)]
-pub struct TurnCredentials {
-    pub username: String,
-    pub password: String,
-    pub urls: Vec<String>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum RelayIncomingMessage {
@@ -207,34 +200,6 @@ impl RelayManager {
         message
     }
 
-    pub fn get_turn_credentials(&self) -> Result<TurnCredentials> {
-        let url = format!("{}/v1/turn?uuid={}", self.relay_url, self.node_id);
-        info!("Fetching TURN credentials from relay at {}...", url);
-
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(5))
-            .build();
-
-        let resp = match self.signed(agent.get(&url), "/v1/turn", b"").call() {
-            Ok(r) => r,
-            Err(e) => return Err(self.refusal("Failed to fetch TURN credentials", e)),
-        };
-
-        if resp.status() == 200 {
-            let creds: TurnCredentials = resp.into_json()?;
-            Ok(creds)
-        } else {
-            let err_msg = resp
-                .into_string()
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            error!("Failed to fetch TURN credentials: {}", err_msg);
-            Err(anyhow::anyhow!(
-                "Failed to fetch TURN credentials: {}",
-                err_msg
-            ))
-        }
-    }
-
     pub fn send_signal(&self, target_uuid: String, payload: Vec<u8>) -> Result<()> {
         let b64_payload = general_purpose::STANDARD.encode(payload);
         let msg = SignalMessage {
@@ -388,7 +353,7 @@ impl RelayManager {
                                                 RelayIncomingMessage::Signal(signal) => {
                                                     match general_purpose::STANDARD.decode(&signal.payload) {
                                                         Ok(decoded_payload) => {
-                                                            info!("Relay: Received message from {} ({} bytes)", signal.source_uuid, decoded_payload.len());
+                                                            debug!("Relay: Received message from {} ({} bytes)", signal.source_uuid, decoded_payload.len());
                                                             let _ = tx.send(IpcMessage::RelayMessage {
                                                                 source_uuid: signal.source_uuid,
                                                                 payload: decoded_payload
@@ -496,37 +461,6 @@ mod tests {
     use super::*;
     use flume;
     use httpmock::prelude::*;
-
-    #[test]
-    fn test_get_turn_credentials() {
-        let server = MockServer::start();
-        let node_id = "test-node".to_string();
-        let (tx, _) = flume::unbounded();
-
-        let relay = RelayManager {
-            node_id: node_id.clone(),
-            relay_url: server.base_url(),
-            tx,
-            outgoing_tx: flume::unbounded().0,
-            identity: None,
-        };
-
-        let mock = server.mock(|when, then| {
-            when.method(GET)
-                .path("/v1/turn")
-                .query_param("uuid", &node_id);
-            then.status(200)
-                .header("content-type", "application/json")
-                .body(r#"{"username":"user","password":"pass","urls":["turn:localhost:3478"]}"#);
-        });
-
-        let creds = relay.get_turn_credentials().unwrap();
-        mock.assert();
-
-        assert_eq!(creds.username, "user");
-        assert_eq!(creds.password, "pass");
-        assert_eq!(creds.urls[0], "turn:localhost:3478");
-    }
 
     #[test]
     fn test_relay_incoming_message_deser() {
@@ -689,14 +623,12 @@ mod tests {
         let mocks = [
             ok("/v1/register", ""),
             ok("/v1/revoke", ""),
-            ok("/v1/turn", r#"{"username":"u","password":"p","urls":[]}"#),
             ok("/v1/feedback", ""),
             ok("/v1/telemetry", ""),
         ];
 
         relay.register().unwrap();
         relay.revoke_device("other".into()).unwrap();
-        relay.get_turn_credentials().unwrap();
         relay.send_feedback("hello", "").unwrap();
         relay.send_telemetry("{}").unwrap();
         mocks.iter().for_each(|mock| mock.assert());
@@ -771,19 +703,13 @@ mod tests {
 
     #[test]
     fn test_only_the_relays_own_403_locks_the_device_out() {
-        let calls: [fn(&RelayManager) -> Result<()>; 2] = [
-            |relay| relay.register(),
-            |relay| relay.get_turn_credentials().map(|_| ()),
-        ];
-        for call in calls {
-            for body in OTHER_403_BODIES {
-                let (error, sent) = refused(body, call);
-                assert!(sent.is_empty(), "{body:?}: {sent:?}");
-                assert!(error.contains("403"), "{error}");
-            }
-            let (_, sent) = refused("revoked\n", call);
-            assert!(sent.len() == 1 && is_lock_out(&sent[0]), "{sent:?}");
+        for body in OTHER_403_BODIES {
+            let (error, sent) = refused(body, RelayManager::register);
+            assert!(sent.is_empty(), "{body:?}: {sent:?}");
+            assert!(error.contains("403"), "{error}");
         }
+        let (_, sent) = refused("revoked\n", RelayManager::register);
+        assert!(sent.len() == 1 && is_lock_out(&sent[0]), "{sent:?}");
     }
 
     /// What the signaling loop reports when the first registration works and everything

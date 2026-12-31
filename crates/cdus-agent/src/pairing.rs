@@ -4,7 +4,7 @@ use cdus_common::{IpcMessage, SyncMessage, TransportType};
 use flume::{Receiver, Sender};
 use parking_lot::Mutex;
 use snow::{params::NoiseParams, Builder, HandshakeState, TransportState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -14,7 +14,6 @@ use tungstenite::{accept, client, Message, WebSocket};
 
 use crate::libp2p_manager::Libp2pManager;
 use crate::relay::RelayManager;
-use crate::turn_manager::{TurnConnection, TurnManager, MAX_DATAGRAM};
 use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +26,29 @@ const DISCONNECTED: u8 = 2;
 /// How long a pairing may wait for an answer before others can use the slot.
 pub(crate) const PAIRING_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 120 });
 
+/// The start of the handshake hash, which both sides know and no other session has.
+type SessionId = [u8; 8];
+
+/// First byte of a relay message that belongs to a session. The others are JSON.
+const SESSION_FRAME: u8 = 2;
+
 /// What a scanned QR code promised: (node ID, one-time secret, static key).
 type ScannedQr = Arc<Mutex<Option<(String, String, Vec<u8>)>>>;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum RelaySignal {
     Noise(Vec<u8>),
-    TurnCandidate { relayed_addr: SocketAddr },
-    Libp2pCandidate { multiaddr: Multiaddr },
-    PairingError { node_id: String, message: String },
+    /// The sender's user agreed, and it is ready to sync in the session with this ID.
+    Ready {
+        session: SessionId,
+    },
+    Libp2pCandidate {
+        multiaddr: Multiaddr,
+    },
+    PairingError {
+        node_id: String,
+        message: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -80,6 +93,13 @@ impl ActivePairingState {
     pub fn is_over(&self) -> bool {
         *self.confirmed.lock() == Some(false) || self.started.elapsed() >= PAIRING_TIMEOUT
     }
+
+    /// `None` until the handshake is complete.
+    fn session_id(&self) -> Option<SessionId> {
+        let handshake = self.handshake.lock();
+        let noise = handshake.as_ref().filter(|n| n.is_handshake_finished())?;
+        noise.get_handshake_hash()[..8].try_into().ok()
+    }
 }
 
 pub struct SyncManager {
@@ -117,8 +137,8 @@ impl Libp2pLink {
             && matches!(self.store.is_device_paired(&id), Ok(true))
     }
 
-    /// TURN loses messages, so of the direct sessions only LAN is better than
-    /// libp2p. `Disconnect` is for the session itself.
+    /// libp2p is a direct connection, so only a LAN session comes before it.
+    /// `Disconnect` is for the session itself.
     fn carries(&self, peer: &PeerId, session: Option<&TransportType>, msg: &SyncMessage) -> bool {
         let session_first = match session {
             Some(TransportType::Relay) => *msg == SyncMessage::Disconnect,
@@ -336,6 +356,8 @@ fn use_qr_secret(active: &QrSecret, offered: Option<&String>) -> bool {
         .is_some()
 }
 
+type RelaySessions = Arc<Mutex<HashMap<String, (SessionId, Sender<Vec<u8>>)>>>;
+
 type PairingSlot = Arc<Mutex<Option<ActivePairingState>>>;
 
 /// Shows a pairing to the user, unless another one is still waiting for an answer.
@@ -372,7 +394,8 @@ pub struct PairingManager {
     relay_background: Mutex<HashMap<String, PairingSlot>>,
     pub sync_manager: Arc<SyncManager>,
     relay_manager: Arc<RelayManager>,
-    turn_manager: Arc<TurnManager>,
+    /// Running sessions over the relay by node ID, and where their messages go.
+    relay_sessions: RelaySessions,
     pub libp2p_manager: Arc<Libp2pManager>,
     active_oob_secret: QrSecret,
     target_oob_secret: ScannedQr,
@@ -389,7 +412,6 @@ impl PairingManager {
         active_pairing: Arc<Mutex<Option<ActivePairingState>>>,
         sync_manager: Arc<SyncManager>,
         relay_manager: Arc<RelayManager>,
-        turn_manager: Arc<TurnManager>,
         libp2p_manager: Arc<Libp2pManager>,
     ) -> Self {
         Self {
@@ -402,7 +424,7 @@ impl PairingManager {
             relay_background: Mutex::new(HashMap::new()),
             sync_manager,
             relay_manager,
-            turn_manager,
+            relay_sessions: Arc::default(),
             libp2p_manager,
             active_oob_secret: Arc::new(Mutex::new(None)),
             target_oob_secret: Arc::new(Mutex::new(None)),
@@ -470,6 +492,11 @@ impl PairingManager {
         self.relay_background.lock().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn forget_relay_session(&self, node_id: &str) {
+        self.relay_sessions.lock().remove(node_id);
+    }
+
     /// Keeps the handshake of an unknown device until it is complete. There is
     /// no PIN to show before that, so it must not keep others off the screen.
     fn keep_unfinished(&self, state: ActivePairingState) {
@@ -497,10 +524,21 @@ impl PairingManager {
         let remote_id = state.remote_id.clone();
         let confirmed = Arc::clone(&state.confirmed);
         let slot = if !ask_user {
+            let mut background = self.relay_background.lock();
+            // Both may ask at the same moment. Only one of the two handshakes may go on.
+            let asking = state.is_initiator;
+            let crossed = background.get(&remote_id).is_some_and(|slot| {
+                slot.lock().as_ref().is_some_and(|s| {
+                    s.is_initiator != asking
+                        && s.started.elapsed() < Duration::from_secs(10)
+                        && (asking || self.node_id > remote_id)
+                })
+            });
+            if crossed {
+                return Err(anyhow::anyhow!("Already connecting to {}", remote_id));
+            }
             let slot = Arc::new(Mutex::new(Some(state)));
-            self.relay_background
-                .lock()
-                .insert(remote_id.clone(), Arc::clone(&slot));
+            background.insert(remote_id.clone(), Arc::clone(&slot));
             slot
         } else {
             claim_pairing(&self.active_pairing, state)?;
@@ -510,7 +548,20 @@ impl PairingManager {
         Ok(())
     }
 
+    /// Must be called in the order in which the messages arrive.
     pub fn handle_relay_message(&self, source_uuid: String, payload: Vec<u8>) {
+        if let Some((&SESSION_FRAME, frame)) = payload.split_first() {
+            // Late messages of an earlier session have another ID.
+            if let (Some((session, tx)), Some((id, data))) = (
+                self.relay_sessions.lock().get(&source_uuid),
+                frame.split_at_checked(8),
+            ) {
+                if id == session {
+                    let _ = tx.send(data.to_vec());
+                }
+            }
+            return;
+        }
         if self.store.is_device_revoked(&self.node_id).unwrap_or(false) {
             warn!("Local device is revoked/locked out. Ignoring relay message.");
             return;
@@ -531,9 +582,9 @@ impl PairingManager {
 
         let signal: RelaySignal = match serde_json::from_slice(&payload) {
             Ok(s) => s,
-            Err(_) => {
-                // Fallback for legacy raw Noise messages if any
-                RelaySignal::Noise(payload)
+            Err(e) => {
+                // An older version still sends TURN addresses.
+                return warn!("Ignoring relay message from {}: {}", source_uuid, e);
             }
         };
 
@@ -559,9 +610,7 @@ impl PairingManager {
                         .send(IpcMessage::StalePairing { node_id, label });
                 }
             }
-            RelaySignal::TurnCandidate { relayed_addr } => {
-                self.handle_turn_candidate(source_uuid, relayed_addr)
-            }
+            RelaySignal::Ready { session } => self.handle_ready(source_uuid, session),
             RelaySignal::Libp2pCandidate { multiaddr } => {
                 self.handle_libp2p_candidate(source_uuid, multiaddr)
             }
@@ -586,6 +635,11 @@ impl PairingManager {
 
             // Protocol Prefix: 0x00 = XX, 0x01 = IK
             let pattern_byte = payload[0];
+            // XX accepts any bytes as its first message, so a late reply of another handshake
+            // would be answered, and that answer too. Replies carry names and are longer.
+            if pattern_byte > 1 || (pattern_byte == 0 && payload.len() > 128) {
+                return Err(anyhow::anyhow!("Not a pairing request"));
+            }
             let pattern = if pattern_byte == 0x01 {
                 "Noise_IK_25519_ChaChaPoly_BLAKE2s"
             } else {
@@ -630,7 +684,7 @@ impl PairingManager {
 
             let mut noise = builder.build_responder().unwrap();
 
-            let mut initiator_payload_buf = [0u8; 1024];
+            let mut initiator_payload_buf = [0u8; 4096];
             match noise.read_message(noise_data, &mut initiator_payload_buf) {
                 Ok(payload_len) => {
                     info!(
@@ -727,7 +781,7 @@ impl PairingManager {
                         sas_nonce: None,
                     };
                     let self_payload_bytes = serde_json::to_vec(&self_payload).unwrap();
-                    let mut out_buf = [0u8; 1024];
+                    let mut out_buf = [0u8; 4096];
                     match noise.write_message(&self_payload_bytes, &mut out_buf) {
                         Ok(n) => {
                             info!(
@@ -798,7 +852,7 @@ impl PairingManager {
 
             let mut handshake_lock = state.handshake.lock();
             if let Some(ref mut noise) = *handshake_lock {
-                let mut buf = [0u8; 1024];
+                let mut buf = [0u8; 4096];
                 match noise.read_message(&payload, &mut buf) {
                     Ok(len) => {
                         if noise.is_handshake_finished() {
@@ -1052,7 +1106,7 @@ impl PairingManager {
                                     sas_nonce: Some(hex::encode(&state.sas)),
                                 };
                                 let self_payload_bytes = serde_json::to_vec(&self_payload).unwrap();
-                                let mut out_buf = [0u8; 2048];
+                                let mut out_buf = [0u8; 4096];
                                 match noise.write_message(&self_payload_bytes, &mut out_buf) {
                                     Ok(n) => {
                                         info!(
@@ -1110,43 +1164,28 @@ impl PairingManager {
         Ok(())
     }
 
-    fn handle_turn_candidate(&self, source_uuid: String, relayed_addr: SocketAddr) {
-        info!(
-            "Received TURN candidate from {}: {}",
-            source_uuid, relayed_addr
-        );
-
+    fn handle_ready(&self, source_uuid: String, session: SessionId) {
         if self.sync_manager.is_manually_disconnected(&source_uuid) {
             return;
         }
-        // Before the local user has accepted, the candidate must not end the pairing.
-        let ready = self
-            .relay_slot(&source_uuid)
-            .lock()
-            .take_if(|s| s.remote_id == source_uuid && *s.confirmed.lock() == Some(true));
+        // If the local user has not accepted yet, the peer hears of it when they do.
+        let ready = self.relay_slot(&source_uuid).lock().take_if(|s| {
+            s.remote_id == source_uuid
+                && *s.confirmed.lock() == Some(true)
+                && s.session_id() == Some(session)
+        });
         let Some(state) = ready else { return };
-        if let Err(e) = self.start_turn_session(source_uuid, relayed_addr, state) {
-            error!("Failed to start TURN session: {}", e);
+        if let Err(e) = self.start_relay_session(source_uuid, session, state) {
+            error!("Failed to start relay session: {}", e);
         }
     }
 
-    fn start_turn_session(
+    fn start_relay_session(
         &self,
         source_uuid: String,
-        relayed_addr: SocketAddr,
+        session: SessionId,
         state: ActivePairingState,
     ) -> Result<()> {
-        let creds = self.relay_manager.get_turn_credentials()?;
-        let (conn, _handle) = self.turn_manager.start_session(creds, Some(relayed_addr))?;
-
-        // Send our candidate back
-        let sig = RelaySignal::TurnCandidate {
-            relayed_addr: conn.local_relayed_addr,
-        };
-        let _ = self
-            .relay_manager
-            .send_signal(source_uuid.clone(), serde_json::to_vec(&sig)?);
-
         let Some(noise) = state.handshake.lock().take() else {
             return Ok(());
         };
@@ -1161,29 +1200,57 @@ impl PairingManager {
             &state.remote_label,
             remote_static.as_deref(),
         )?;
-        let _ = self.ipc_tx.send(IpcMessage::PairingResult {
-            success: true,
-            node_id: source_uuid.clone(),
-            label: state.remote_label.clone(),
-            error: None,
-        });
 
+        // The peer may send as soon as it hears that we are ready.
+        let (tx, frames) = flume::unbounded();
+        self.relay_sessions
+            .lock()
+            .insert(source_uuid.clone(), (session, tx));
+        self.relay_manager.send_signal(
+            source_uuid.clone(),
+            serde_json::to_vec(&RelaySignal::Ready { session })?,
+        )?;
+        if !state.is_reconnect {
+            let _ = self.ipc_tx.send(IpcMessage::PairingResult {
+                success: true,
+                node_id: source_uuid.clone(),
+                label: state.remote_label.clone(),
+                error: None,
+            });
+        }
+
+        let link = RelayLink {
+            relay: Arc::clone(&self.relay_manager),
+            node_id: source_uuid.clone(),
+            session,
+            transport,
+            waiting: VecDeque::new(),
+            unconfirmed: 0,
+            incoming: Vec::new(),
+        };
+        let sessions = Arc::clone(&self.relay_sessions);
         let sync_manager = Arc::clone(&self.sync_manager);
         let ipc_tx = self.ipc_tx.clone();
         let store = Arc::clone(&self.store);
         let libp2p_manager = Arc::clone(&self.libp2p_manager);
         thread::spawn(move || {
-            if let Err(e) = run_turn_sync_session(
-                conn,
-                transport,
-                source_uuid.clone(),
+            if let Err(e) = run_relay_session(
+                link,
+                frames,
                 state.remote_label,
                 sync_manager,
                 ipc_tx,
                 store,
                 libp2p_manager,
             ) {
-                error!("TURN sync session error for {}: {}", source_uuid, e);
+                error!("Relay session error for {}: {}", source_uuid, e);
+            }
+            let mut sessions = sessions.lock();
+            if sessions
+                .get(&source_uuid)
+                .is_some_and(|(id, _)| *id == session)
+            {
+                sessions.remove(&source_uuid);
             }
         });
         Ok(())
@@ -1204,12 +1271,11 @@ impl PairingManager {
         confirmed: Arc<Mutex<Option<bool>>>,
     ) {
         let relay_manager = Arc::clone(&self.relay_manager);
-        let turn_manager = Arc::clone(&self.turn_manager);
 
         thread::spawn(move || {
             info!("Monitoring relay pairing for {}", remote_uuid);
             let deadline = Instant::now() + PAIRING_TIMEOUT;
-            let mut candidate_sent = false;
+            let mut ready_sent = false;
             while owns_pairing(&slot, &confirmed) {
                 let status = *confirmed.lock();
                 if status == Some(false) || Instant::now() >= deadline {
@@ -1218,32 +1284,15 @@ impl PairingManager {
                     break;
                 }
 
-                if status == Some(true) && !candidate_sent {
-                    candidate_sent = true;
-                    info!(
-                        "Relay pairing confirmed locally for {}. Fetching TURN credentials.",
-                        remote_uuid
-                    );
-                    if let Ok(creds) = relay_manager.get_turn_credentials() {
-                        // Initiator allocates and sends candidate first
-                        match turn_manager.start_session(creds, None) {
-                            Ok((conn, _handle)) => {
-                                let relayed_addr = conn.local_relayed_addr;
-                                let sig = RelaySignal::TurnCandidate { relayed_addr };
-                                let sig_bytes = serde_json::to_vec(&sig).unwrap();
-                                if let Err(e) =
-                                    relay_manager.send_signal(remote_uuid.clone(), sig_bytes)
-                                {
-                                    error!("Failed to send TURN candidate via relay: {}", e);
-                                }
-
-                                // The session will be started in handle_turn_candidate when peer responds
-                            }
-                            Err(e) => {
-                                error!("Failed to start TURN session for {}: {}", remote_uuid, e)
-                            }
-                        }
+                let session = slot.lock().as_ref().and_then(|s| s.session_id());
+                if let (Some(true), Some(session), false) = (status, session, ready_sent) {
+                    ready_sent = true;
+                    info!("Relay pairing confirmed locally for {}.", remote_uuid);
+                    let signal = serde_json::to_vec(&RelaySignal::Ready { session }).unwrap();
+                    if let Err(e) = relay_manager.send_signal(remote_uuid.clone(), signal) {
+                        error!("Failed to tell {} that we are ready: {}", remote_uuid, e);
                     }
+                    // The session starts in handle_ready when the peer answers.
                 }
                 thread::sleep(Duration::from_millis(200));
             }
@@ -1352,7 +1401,7 @@ impl PairingManager {
             }
         };
 
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 4096];
         match noise.write_message(&first, &mut buf) {
             Ok(n) => {
                 info!(
@@ -1875,49 +1924,145 @@ pub(crate) fn initial_clipboard(store: &Store) -> Option<SyncMessage> {
         .then_some(SyncMessage::ClipboardUpdate { content, timestamp })
 }
 
-/// TURN carries one Noise message per datagram, so a larger one is skipped.
-// shortcut: images and long notes never cross TURN, split them if relay-only peers need them
-fn send_over_turn(
-    conn: &TurnConnection,
-    transport: &mut TransportState,
-    msg: &SyncMessage,
-) -> Result<()> {
-    let data = msg.to_vec()?;
-    if data.len() + NOISE_TAG > MAX_DATAGRAM {
-        warn!(
-            "Skipping message of {} bytes: too large for TURN",
-            data.len()
-        );
-        return Ok(());
+/// How to reach us and our other devices.
+fn known_peers(store: &Store, libp2p_manager: &Libp2pManager, node_id: &str) -> SyncMessage {
+    let mut peers = vec![cdus_common::PeerExchangeRecord {
+        node_id: libp2p_manager.get_peer_id().to_string(),
+        addresses: libp2p_manager
+            .get_listen_addresses()
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect(),
+    }];
+    for device in store.get_paired_devices().unwrap_or_default() {
+        let (Some(ips), Some(port)) = (device.last_known_ips, device.last_known_port) else {
+            continue;
+        };
+        if device.node_id != node_id && !ips.is_empty() {
+            peers.push(cdus_common::PeerExchangeRecord {
+                node_id: device.node_id,
+                addresses: ips
+                    .iter()
+                    .map(|ip| format!("/ip4/{}/tcp/{}", ip, port))
+                    .collect(),
+            });
+        }
     }
-    let mut out = vec![0u8; data.len() + NOISE_TAG];
-    let n = transport.write_message(&data, &mut out)?;
-    out.truncate(n);
-    conn.tx.send(out)?;
-    Ok(())
+    SyncMessage::PeerExchange { peers }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_turn_sync_session(
-    conn: TurnConnection,
-    transport: TransportState,
+/// Part of a message in one relay frame. The relay takes up to 32 KB, base64 included.
+const RELAY_CHUNK: usize = 16 << 10;
+/// Frames under way that the peer has not confirmed. The relay drops a device for
+/// which 256 are waiting.
+const RELAY_WINDOW: usize = 16;
+/// Marks the first and the last part of a message.
+const FIRST: u8 = 1;
+const LAST: u8 = 2;
+
+/// An encrypted session through the relay's web connection, which keeps the order.
+/// A lost frame cannot be repaired: the peers then connect again.
+struct RelayLink {
+    relay: Arc<RelayManager>,
     node_id: String,
+    session: SessionId,
+    transport: TransportState,
+    /// Parts that have not left yet.
+    waiting: VecDeque<Vec<u8>>,
+    unconfirmed: usize,
+    /// The parts so far of the message that is arriving.
+    incoming: Vec<u8>,
+}
+
+impl RelayLink {
+    fn queue(&mut self, msg: &SyncMessage) -> Result<()> {
+        let data = msg.to_vec()?;
+        if data.len() > MAX_SYNC_MESSAGE {
+            warn!("Skipping message of {} bytes: too large", data.len());
+            return Ok(());
+        }
+        let parts = data.len().div_ceil(RELAY_CHUNK);
+        for (i, chunk) in data.chunks(RELAY_CHUNK).enumerate() {
+            let first = if i == 0 { FIRST } else { 0 };
+            let last = if i + 1 == parts { LAST } else { 0 };
+            self.waiting.push_back([&[first | last], chunk].concat());
+        }
+        Ok(())
+    }
+
+    /// Sends as much as the peer can take now.
+    fn send_waiting(&mut self) -> Result<()> {
+        while self.unconfirmed < RELAY_WINDOW {
+            let Some(part) = self.waiting.pop_front() else {
+                break;
+            };
+            self.send(&part)?;
+            self.unconfirmed += 1;
+        }
+        Ok(())
+    }
+
+    /// The last message of a session does not wait for anything.
+    fn send_last(&mut self, msg: &SyncMessage) -> Result<()> {
+        self.waiting.clear();
+        self.queue(msg)?;
+        while let Some(part) = self.waiting.pop_front() {
+            self.send(&part)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, part: &[u8]) -> Result<()> {
+        let mut frame = [&[SESSION_FRAME], &self.session[..]].concat();
+        let start = frame.len();
+        frame.resize(start + part.len() + NOISE_TAG, 0);
+        self.transport.write_message(part, &mut frame[start..])?;
+        self.relay.send_signal(self.node_id.clone(), frame)
+    }
+
+    /// The message that this frame completes, if any.
+    fn receive(&mut self, frame: &[u8]) -> Result<Option<SyncMessage>> {
+        let mut part = vec![0u8; frame.len()];
+        let n = self.transport.read_message(frame, &mut part)?;
+        // An empty frame confirms one of ours.
+        let Some((flags, chunk)) = part[..n].split_first() else {
+            self.unconfirmed = self.unconfirmed.saturating_sub(1);
+            return Ok(None);
+        };
+        self.send(&[])?;
+        if flags & FIRST != 0 {
+            self.incoming.clear();
+        }
+        if self.incoming.len() + chunk.len() > MAX_SYNC_MESSAGE {
+            return Err(anyhow::anyhow!("Message is too large"));
+        }
+        self.incoming.extend_from_slice(chunk);
+        if flags & LAST == 0 {
+            return Ok(None);
+        }
+        Ok(SyncMessage::from_slice(&std::mem::take(&mut self.incoming)).ok())
+    }
+}
+
+fn run_relay_session(
+    link: RelayLink,
+    frames: Receiver<Vec<u8>>,
     label: String,
     sync_manager: Arc<SyncManager>,
     ipc_tx: Sender<IpcMessage>,
     store: Arc<Store>,
     libp2p_manager: Arc<Libp2pManager>,
 ) -> Result<()> {
+    let node_id = link.node_id.clone();
     if sync_manager.is_manually_disconnected(&node_id) {
         info!("No session: the user disconnected {}", node_id);
         return Ok(());
     }
     let (tx, rx) = flume::unbounded::<SyncMessage>();
     sync_manager.add_peer(node_id.clone(), tx.clone(), TransportType::Relay);
-    let res = turn_sync_loop(
-        conn,
-        transport,
-        &node_id,
+    let res = relay_sync_loop(
+        link,
+        frames,
         &label,
         rx,
         &ipc_tx,
@@ -1930,10 +2075,9 @@ fn run_turn_sync_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn turn_sync_loop(
-    conn: TurnConnection,
-    mut transport: TransportState,
-    node_id: &str,
+fn relay_sync_loop(
+    mut link: RelayLink,
+    frames: Receiver<Vec<u8>>,
     label: &str,
     rx: Receiver<SyncMessage>,
     ipc_tx: &Sender<IpcMessage>,
@@ -1941,147 +2085,89 @@ fn turn_sync_loop(
     libp2p_manager: &Libp2pManager,
     sync_manager: &SyncManager,
 ) -> Result<()> {
-    info!("TURN Sync session started for {} ({})", label, node_id);
+    let node_id = link.node_id.clone();
+    info!("Relay session started for {} ({})", label, node_id);
 
-    // Initial PEX: Send our known peers to this new peer via TURN
-    let mut pex_records = Vec::new();
-    pex_records.push(cdus_common::PeerExchangeRecord {
-        node_id: libp2p_manager.get_peer_id().to_string(),
-        addresses: libp2p_manager
-            .get_listen_addresses()
-            .into_iter()
-            .map(|a| a.to_string())
-            .collect(),
-    });
-
-    if let Ok(paired) = store.get_paired_devices() {
-        for device in paired {
-            if device.node_id != node_id {
-                let mut addrs = Vec::new();
-                if let Some(ips) = device.last_known_ips {
-                    if let Some(port) = device.last_known_port {
-                        for ip in ips {
-                            addrs.push(format!("/ip4/{}/tcp/{}", ip, port));
-                        }
-                    }
-                }
-                if !addrs.is_empty() {
-                    pex_records.push(cdus_common::PeerExchangeRecord {
-                        node_id: device.node_id,
-                        addresses: addrs,
-                    });
-                }
-            }
-        }
-    }
-
-    if !pex_records.is_empty() {
-        info!(
-            "Sending PEX update ({} peers) to {} via TURN",
-            pex_records.len(),
-            label
-        );
-        let pex_msg = SyncMessage::PeerExchange { peers: pex_records };
-        send_over_turn(&conn, &mut transport, &pex_msg)?;
-    }
-
+    link.queue(&known_peers(store, libp2p_manager, &node_id))?;
     if let Some(msg) = initial_clipboard(store) {
-        send_over_turn(&conn, &mut transport, &msg)?;
+        link.queue(&msg)?;
     }
 
-    let mut last_turn_ping = Instant::now();
-    let mut last_turn_activity = Instant::now();
-    let turn_ping_interval = Duration::from_secs(15);
-    let turn_peer_timeout = Duration::from_secs(60);
+    let ping_interval = Duration::from_secs(15);
+    let peer_timeout = Duration::from_secs(60);
+    let mut last_ping = Instant::now();
+    let mut last_activity = Instant::now();
 
     loop {
-        // 1. Check for incoming messages from peer via TURN
-        if let Ok(data) = conn.rx.try_recv() {
-            last_turn_activity = Instant::now();
-            let mut out = vec![0u8; data.len()];
-            match transport.read_message(&data, &mut out) {
-                Ok(n) => {
-                    out.truncate(n);
-                    if let Ok(msg) = SyncMessage::from_slice(&out) {
-                        if !matches!(store.is_device_paired(node_id), Ok(true)) {
-                            info!("Peer {} is no longer paired, closing session", label);
-                            break;
-                        }
-                        let closing = ends_session(&msg, node_id);
-                        match msg {
-                            _ if sync_manager.is_manually_disconnected(node_id) => {}
-                            SyncMessage::PeerExchange { peers } => {
-                                inject_pex(libp2p_manager, peers)
-                            }
-                            SyncMessage::Ping => {
-                                send_over_turn(&conn, &mut transport, &SyncMessage::Pong)?
-                            }
-                            msg => dispatch_sync_message(msg, node_id, label.to_string(), ipc_tx),
-                        }
-                        if closing {
-                            info!("Peer {} closed the TURN session", label);
-                            break;
-                        }
+        // 1. Outgoing messages
+        if sync_manager.is_manually_disconnected(&node_id) {
+            return link.send_last(&SyncMessage::Disconnect);
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(msg) if ends_session(&msg, &node_id) => {
+                    link.send_last(&msg)?;
+                    if msg == SyncMessage::Disconnect {
+                        info!("Sent Disconnect to peer {} over the relay", label);
+                        return Ok(());
                     }
                 }
-                Err(e) => {
-                    error!("Noise decryption failed via TURN: {}", e);
-                    break;
+                Ok(msg) => link.queue(&msg)?,
+                Err(flume::TryRecvError::Empty) => break,
+                Err(flume::TryRecvError::Disconnected) => {
+                    info!("Closing relay session for {}", label);
+                    return Ok(());
                 }
             }
         }
+        if last_ping.elapsed() >= ping_interval {
+            last_ping = Instant::now();
+            // Everything is confirmed, so while data moves there is no need to ask.
+            if link.waiting.is_empty() && link.unconfirmed == 0 {
+                link.queue(&SyncMessage::Ping)?;
+            }
+        }
+        if !link.waiting.is_empty() {
+            if !matches!(store.is_device_paired(&node_id), Ok(true)) {
+                info!("Peer {} is no longer paired, closing session", label);
+                return Ok(());
+            }
+            link.send_waiting()?;
+        }
 
-        // 2. Check for outgoing messages
-        // An older session of the peer never gets the Disconnect that the newest one gets.
-        let next = if sync_manager.is_manually_disconnected(node_id) {
-            Ok(SyncMessage::Disconnect)
-        } else {
-            rx.try_recv()
-        };
-        match next {
-            Ok(msg) => {
-                if !may_send(store, node_id, &msg) {
+        // 2. Incoming messages
+        match frames.recv_timeout(Duration::from_millis(50)) {
+            Ok(frame) => {
+                let msg = link.receive(&frame)?;
+                last_activity = Instant::now();
+                let Some(msg) = msg else { continue };
+                if !matches!(store.is_device_paired(&node_id), Ok(true)) {
                     info!("Peer {} is no longer paired, closing session", label);
-                    break;
+                    return Ok(());
                 }
-                send_over_turn(&conn, &mut transport, &msg)?;
-                if msg == SyncMessage::Disconnect {
-                    info!(
-                        "Sent Disconnect to peer {} via TURN, closing session",
-                        label
-                    );
-                    break;
+                let closing = ends_session(&msg, &node_id);
+                match msg {
+                    _ if sync_manager.is_manually_disconnected(&node_id) => {}
+                    SyncMessage::PeerExchange { peers } => inject_pex(libp2p_manager, peers),
+                    SyncMessage::Ping | SyncMessage::Pong => {}
+                    msg => dispatch_sync_message(msg, &node_id, label.to_string(), ipc_tx),
+                }
+                if closing {
+                    info!("Peer {} closed the relay session", label);
+                    return Ok(());
                 }
             }
-            Err(flume::TryRecvError::Disconnected) => {
-                info!(
-                    "Outgoing channel disconnected, closing TURN sync session for {}",
-                    label
-                );
-                break;
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                info!("A newer relay session replaces the one with {}", label);
+                return Ok(());
             }
-            Err(flume::TryRecvError::Empty) => {}
         }
-
-        // 3. Periodic heartbeat ping over TURN to keep NAT pinholes open and detect dead sessions
-        if last_turn_ping.elapsed() >= turn_ping_interval {
-            last_turn_ping = Instant::now();
-            send_over_turn(&conn, &mut transport, &SyncMessage::Ping)?;
+        if last_activity.elapsed() >= peer_timeout {
+            info!("Peer {} timed out over the relay, closing session", label);
+            return Ok(());
         }
-
-        // 4. Inactivity watchdog for TURN
-        if last_turn_activity.elapsed() >= turn_peer_timeout {
-            info!(
-                "Peer {} heartbeat timed out via TURN after {:?}, closing session",
-                label, turn_peer_timeout
-            );
-            break;
-        }
-
-        thread::sleep(Duration::from_millis(100));
     }
-
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3110,51 +3196,8 @@ fn sync_loop(
         label, node_id
     );
 
-    // Initial PEX: Send our known peers to this new peer
-    let mut pex_records = Vec::new();
-
-    // 1. Add our own listen addresses
-    pex_records.push(cdus_common::PeerExchangeRecord {
-        node_id: libp2p_manager.get_peer_id().to_string(),
-        addresses: libp2p_manager
-            .get_listen_addresses()
-            .into_iter()
-            .map(|a| a.to_string())
-            .collect(),
-    });
-
-    // 2. Add other paired devices (as potential bridge points)
-    if let Ok(paired) = store.get_paired_devices() {
-        for device in paired {
-            if device.node_id != node_id {
-                let mut addrs = Vec::new();
-                if let Some(ips) = device.last_known_ips {
-                    if let Some(port) = device.last_known_port {
-                        for ip in ips {
-                            addrs.push(format!("/ip4/{}/tcp/{}", ip, port));
-                        }
-                    }
-                }
-                if !addrs.is_empty() {
-                    pex_records.push(cdus_common::PeerExchangeRecord {
-                        node_id: device.node_id,
-                        addresses: addrs,
-                    });
-                }
-            }
-        }
-    }
-
-    if !pex_records.is_empty() {
-        info!(
-            "Sending PEX update ({} peers) to {}",
-            pex_records.len(),
-            label
-        );
-        let pex_msg = SyncMessage::PeerExchange { peers: pex_records };
-        if let Ok(data) = pex_msg.to_vec() {
-            let _ = write_ws_framed(&mut ws, &mut transport, &data);
-        }
+    if let Ok(data) = known_peers(store, libp2p_manager, node_id).to_vec() {
+        let _ = write_ws_framed(&mut ws, &mut transport, &data);
     }
 
     if let Some(msg) = initial_clipboard(store) {
@@ -3578,25 +3621,6 @@ mod tests {
         });
         write_ws_framed(&mut ws, &mut transport, &vec![0; len]).unwrap();
         reader.join().unwrap().len()
-    }
-
-    #[test]
-    fn turn_skips_what_does_not_fit_a_datagram() {
-        let (tx, sent) = flume::unbounded();
-        let conn = TurnConnection {
-            local_relayed_addr: "127.0.0.1:9".parse().unwrap(),
-            tx,
-            rx: flume::unbounded().1,
-        };
-        let mut transport = noise_transport();
-        for (len, datagrams) in [(1900, 1), (2048, 1), (100, 2)] {
-            let clip = SyncMessage::ClipboardUpdate {
-                content: "x".repeat(len),
-                timestamp: 1,
-            };
-            send_over_turn(&conn, &mut transport, &clip).unwrap();
-            assert_eq!(sent.len(), datagrams);
-        }
     }
 
     #[test]

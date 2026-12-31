@@ -5,7 +5,6 @@ pub mod notes;
 pub mod pairing;
 pub mod relay;
 pub mod store;
-pub mod turn_manager;
 pub mod utils;
 
 #[cfg(test)]
@@ -720,10 +719,8 @@ pub fn daemon_loop(
                     source_uuid,
                     payload,
                 } => {
-                    let pm_clone = Arc::clone(&pm);
-                    thread::spawn(move || {
-                        pm_clone.handle_relay_message(source_uuid, payload);
-                    });
+                    // Not in a thread of its own: the order matters.
+                    pm.handle_relay_message(source_uuid, payload);
                 }
                 IpcMessage::SendFile { node_id, path } => {
                     if store.is_device_revoked(pm.node_id()).unwrap_or(false) {
@@ -1222,7 +1219,7 @@ pub fn daemon_loop(
             }
         }
 
-        // Nothing announces a peer that is reached only over libp2p or TURN.
+        // Nothing announces a peer that is reached only over libp2p or the relay.
         if last_greeting.elapsed() >= Duration::from_secs(1) {
             last_greeting = std::time::Instant::now();
             for peer in sync_manager.due_retries() {

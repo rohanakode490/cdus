@@ -285,8 +285,6 @@ fn start_core(path: &Path, device_name: &str) -> Result<String, String> {
     let (relay, relay_rx) =
         cdus_agent::relay::RelayManager::new(node_id.clone(), RELAY_URL.to_string(), tx.clone());
     let relay = Arc::new(relay.with_identity(&private_key, Arc::clone(&store)));
-    let turn = cdus_agent::turn_manager::TurnManager::new()
-        .map_err(|e| format!("Failed to init TURN: {}", e))?;
     let libp2p_manager = cdus_agent::libp2p_manager::Libp2pManager::new_with_download_dir(
         private_key.clone(),
         tx.clone(),
@@ -306,7 +304,6 @@ fn start_core(path: &Path, device_name: &str) -> Result<String, String> {
         Arc::clone(&*ACTIVE_PAIRING),
         Arc::clone(&sync_manager),
         Arc::clone(&relay),
-        Arc::new(turn),
         Arc::clone(&libp2p_manager),
     ));
 

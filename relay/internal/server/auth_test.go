@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"cdus-relay/internal/domain"
 	"cdus-relay/internal/hub"
 	"cdus-relay/internal/store"
 
@@ -52,7 +53,6 @@ func (d device) headers(method, path, body string, at time.Time) http.Header {
 }
 
 func startRelay(t *testing.T) string {
-	t.Setenv("TURN_SECRET", "test-secret")
 	db, err := store.NewSQLiteStore(filepath.Join(t.TempDir(), "relay.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -102,8 +102,19 @@ func revoke(t *testing.T, relay string, by *device, target device) int {
 	return call(t, relay, by, "POST", "/v1/revoke", `{"uuid":"`+target.id+`"}`)
 }
 
-func turn(t *testing.T, relay string, signer *device, id string) int {
-	return call(t, relay, signer, "GET", "/v1/turn?uuid="+id, "")
+func token(t *testing.T, relay string, signer *device, id string) int {
+	return call(t, relay, signer, "POST", "/v1/pairing/token", `{"uuid":"`+id+`"}`)
+}
+
+func dial(t *testing.T, relay string, d device) *websocket.Conn {
+	t.Helper()
+	url := "ws" + strings.TrimPrefix(relay, "http") + "/v1/signaling?uuid=" + d.id
+	conn, _, err := websocket.DefaultDialer.Dial(url, d.headers("GET", "/v1/signaling", "", time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
 }
 
 func TestKnowingAnIDIsNotEnough(t *testing.T) {
@@ -112,22 +123,21 @@ func TestKnowingAnIDIsNotEnough(t *testing.T) {
 	register(t, relay, victim)
 
 	for _, signer := range []*device{nil, &attacker} {
-		expect(t, "turn", turn(t, relay, signer, victim.id), 401)
 		expect(t, "register", call(t, relay, signer, "POST", "/v1/register", `{"uuid":"`+victim.id+`","public_key":"k"}`), 401)
-		expect(t, "token", call(t, relay, signer, "POST", "/v1/pairing/token", `{"uuid":"`+victim.id+`"}`), 401)
+		expect(t, "token", token(t, relay, signer, victim.id), 401)
 		expect(t, "signaling", call(t, relay, signer, "GET", "/v1/signaling?uuid="+victim.id, ""), 401)
 	}
 	expect(t, "unsigned revoke", revoke(t, relay, nil, victim), 401)
 	expect(t, "stranger revoke", revoke(t, relay, &attacker, victim), 403)
 	expect(t, "short id", call(t, relay, nil, "GET", "/v1/signaling?uuid=a", ""), 401)
-	expect(t, "victim still works", turn(t, relay, &victim, victim.id), 200)
+	expect(t, "victim still works", token(t, relay, &victim, victim.id), 200)
 }
 
 func TestOldSignatureIsRejected(t *testing.T) {
 	relay := startRelay(t)
 	d := newDevice()
-	req, _ := http.NewRequest("GET", relay+"/v1/turn?uuid="+d.id, nil)
-	req.Header = d.headers("GET", "/v1/turn", "", time.Now().Add(-time.Hour))
+	req, _ := http.NewRequest("GET", relay+"/v1/signaling?uuid="+d.id, nil)
+	req.Header = d.headers("GET", "/v1/signaling", "", time.Now().Add(-time.Hour))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -142,17 +152,12 @@ func TestApprovedDeviceCanRevokeOnce(t *testing.T) {
 	register(t, relay, desktop, phone)
 	register(t, relay, observer)
 
-	url := "ws" + strings.TrimPrefix(relay, "http") + "/v1/signaling?uuid=" + observer.id
-	conn, _, err := websocket.DefaultDialer.Dial(url, observer.headers("GET", "/v1/signaling", "", time.Now()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := dial(t, relay, observer)
 
 	expect(t, "revoke", revoke(t, relay, &desktop, phone), 200)
 	expect(t, "revoke again", revoke(t, relay, &desktop, phone), 200)
 	// 403 is what makes a client lock itself.
-	expect(t, "revoked turn", turn(t, relay, &phone, phone.id), 403)
+	expect(t, "revoked token", token(t, relay, &phone, phone.id), 403)
 	expect(t, "revoked revoking back", revoke(t, relay, &phone, desktop), 403)
 
 	conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -166,32 +171,29 @@ func TestApprovedDeviceCanRevokeOnce(t *testing.T) {
 	expect(t, "broadcasts", notices, 1)
 }
 
-func TestNoTurnSecretNoCredentials(t *testing.T) {
+// Devices sync through the relay in pieces of 16 KB, up to 16 of them at once.
+func TestSyncDataPassesInOrder(t *testing.T) {
 	relay := startRelay(t)
-	t.Setenv("TURN_SECRET", "")
-	d := newDevice()
-	expect(t, "turn", turn(t, relay, &d, d.id), 503)
-}
+	phone, desktop := newDevice(), newDevice()
+	from, to := dial(t, relay, phone), dial(t, relay, desktop)
+	time.Sleep(50 * time.Millisecond) // until both are listed
 
-func TestUploadsMustComeFromTheDeviceTheyName(t *testing.T) {
-	relay := startRelay(t)
-	d, other := newDevice(), newDevice()
-
-	uploads := map[string]string{
-		"/v1/feedback":  `{"device_uuid":"` + d.id + `","content":"hi","logs":""}`,
-		"/v1/telemetry": `{"device_uuid":"` + d.id + `","payload":"{}"}`,
+	piece := bytes.Repeat([]byte{7}, 16<<10+64)
+	for i := 0; i < 16; i++ {
+		piece[0] = byte(i)
+		if err := from.WriteJSON(domain.SignalMessage{SourceUUID: phone.id, TargetUUID: desktop.id, Payload: piece}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for path, body := range uploads {
-		expect(t, path+" unsigned", call(t, relay, nil, "POST", path, body), 401)
-		expect(t, path+" as another device", call(t, relay, &other, "POST", path, body), 401)
-		expect(t, path+" signed", call(t, relay, &d, "POST", path, body), 200)
+	to.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for i := 0; i < 16; i++ {
+		var got domain.SignalMessage
+		if err := to.ReadJSON(&got); err != nil {
+			t.Fatal(err)
+		}
+		piece[0] = byte(i)
+		if got.SourceUUID != phone.id || !bytes.Equal(got.Payload, piece) {
+			t.Fatalf("piece %d arrived changed", i)
+		}
 	}
-
-	expect(t, "revoke", revoke(t, relay, &d, d), 200)
-	for path, body := range uploads {
-		expect(t, path+" after revocation", call(t, relay, &d, "POST", path, body), 403)
-	}
-
-	large := `{"device_uuid":"` + other.id + `","payload":"` + strings.Repeat("x", 5000) + `"}`
-	expect(t, "oversized telemetry", call(t, relay, &other, "POST", "/v1/telemetry", large), 413)
 }

@@ -39,4 +39,4 @@ CDUS is intentionally engineered without heavy asynchronous runtimes like Tokio 
 CDUS employs a dual-path networking engine:
 
 1. **Direct Peer-to-Peer (LAN & PEX):** Discovers local peers using mDNS UDP broadcasts and Peer Exchange (PEX). Once paired, peers stream data directly over encrypted TCP/WebSocket connections.
-2. **Relay Fallback (TURN-based):** When peers reside on restrictive carrier-grade NATs (CGNAT) or corporate networks, CDUS transparently routes encrypted chunks through a lightweight Go relay. Chunks remain end-to-end encrypted; the relay forwards raw bytes without decrypting payloads.
+2. **Relay Fallback:** When peers sit on separate networks and cannot reach each other directly, CDUS sends clipboard, notes and notifications through a lightweight Go relay. They stay end-to-end encrypted; the relay forwards them without being able to read them. Files always need a direct connection.

@@ -889,16 +889,16 @@ mod tests {
     }
 
     #[test]
-    fn turn_session_does_not_replace_libp2p() {
+    fn relay_session_does_not_replace_libp2p() {
         let net = net();
         let id = net.peer.to_string();
         net.store.add_paired_device(&id, "Friend", None).unwrap();
         let (wait, quiet) = (Duration::from_secs(5), Duration::from_secs(1));
-        let (turn, rx) = flume::unbounded();
+        let (relay, rx) = flume::unbounded();
         net.sync
-            .add_peer(id.clone(), turn, cdus_common::TransportType::Relay);
+            .add_peer(id.clone(), relay, cdus_common::TransportType::Relay);
 
-        // Once, and over libp2p: TURN loses messages.
+        // Once, and over libp2p, which is direct.
         net.sync.broadcast(clip("to all"));
         assert_eq!(net.seen.recv_timeout(wait).unwrap(), Ok(clip("to all")));
         assert!(net.sync.send_to_peer(&id, clip("to one")));
@@ -910,7 +910,7 @@ mod tests {
         net.sync.broadcast(SyncMessage::Disconnect);
         assert_eq!(rx.drain().count(), 2);
 
-        // TURN is what is left without libp2p.
+        // The relay is what is left without libp2p.
         net.sync.set_libp2p_connected(net.peer, false);
         net.sync.broadcast(clip("to all"));
         assert!(net.sync.send_to_peer(&id, clip("to one")));

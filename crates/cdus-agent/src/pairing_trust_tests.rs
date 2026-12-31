@@ -7,11 +7,11 @@ use crate::pairing::{
 };
 use crate::relay::{RelayManager, SignalMessage};
 use crate::store::Store;
-use crate::turn_manager::TurnManager;
 use base64::{engine::general_purpose, Engine as _};
 use cdus_common::{IpcMessage, SyncMessage};
 use parking_lot::Mutex;
 use snow::{Builder, HandshakeState};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -53,7 +53,6 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
         Arc::clone(&pairing),
         Arc::clone(&sync),
         Arc::new(relay),
-        Arc::new(TurnManager::new().unwrap()),
         Arc::new(lm),
     ));
     Node {
@@ -136,6 +135,8 @@ fn next_reply(victim: &Node) -> Vec<u8> {
     let bytes = general_purpose::STANDARD.decode(msg.payload).unwrap();
     match serde_json::from_slice(&bytes).unwrap() {
         RelaySignal::Noise(noise) => noise,
+        // From an earlier handshake.
+        RelaySignal::Ready { .. } => next_reply(victim),
         other => panic!("expected a Noise reply, got {other:?}"),
     }
 }
@@ -546,13 +547,11 @@ fn relay_signals_do_not_deadlock_pairing() {
     if victim.id > peer.id {
         std::mem::swap(&mut victim, &mut peer);
     }
-    let candidate = || RelaySignal::TurnCandidate {
-        relayed_addr: "127.0.0.1:9".parse().unwrap(),
-    };
+    let ready = || RelaySignal::Ready { session: [0; 8] };
     victim.pm.initiate_remote_pairing(peer.id.clone());
 
     // The peer accepted first: this side has still to answer.
-    deliver(&victim, &peer.id, candidate());
+    deliver(&victim, &peer.id, ready());
     assert_eq!(on_screen(&victim), Some(peer.id.clone()));
 
     deliver(&victim, &peer.id, RelaySignal::Noise(vec![7; 60]));
@@ -560,8 +559,9 @@ fn relay_signals_do_not_deadlock_pairing() {
 
     victim.pm.initiate_remote_pairing(peer.id.clone());
     *victim.pairing.lock().as_ref().unwrap().confirmed.lock() = Some(true);
-    deliver(&victim, &peer.id, candidate());
-    assert_eq!(on_screen(&victim), None);
+    deliver(&victim, &peer.id, ready());
+    // It belongs to another handshake: this one is not complete.
+    assert_eq!(on_screen(&victim), Some(peer.id.clone()));
 }
 
 #[test]
@@ -1027,10 +1027,7 @@ fn a_disconnected_device_is_refused_over_the_relay() {
     forward(&a, &b);
     a.pm.disconnect_device(&b.id);
     forward(&b, &a);
-    let candidate = RelaySignal::TurnCandidate {
-        relayed_addr: "127.0.0.1:1".parse().unwrap(),
-    };
-    deliver(&a, &b.id, candidate);
+    deliver(&a, &b.id, RelaySignal::Ready { session: [0; 8] });
     assert!(a.relay_out.is_empty(), "answered");
     // Neither does a new one start. The other device is told, so that it stops waiting.
     let request = ik_request(&a, &b);
@@ -1128,4 +1125,157 @@ fn a_disconnected_device_that_connects_by_address_is_refused_quietly() {
     assert!(quiet(&b, 3) && quiet(&a, 1));
     assert_eq!(on_screen(&a), None);
     assert!(!session(&a, &b));
+}
+
+/// Carries what the nodes send each other, as the relay does. Returns the number of
+/// session frames so far.
+fn relay_between(a: &Node, b: &Node) -> Arc<AtomicUsize> {
+    let frames = Arc::new(AtomicUsize::new(0));
+    for (from, to) in [(a, b), (b, a)] {
+        let (out, id, pm) = (from.relay_out.clone(), from.id.clone(), to.pm.clone());
+        let frames = Arc::clone(&frames);
+        thread::spawn(move || {
+            for msg in out.iter() {
+                let bytes = general_purpose::STANDARD.decode(msg.payload).unwrap();
+                frames.fetch_add((bytes[0] == 2) as usize, Ordering::SeqCst);
+                pm.handle_relay_message(id.clone(), bytes);
+            }
+        });
+    }
+    frames
+}
+
+fn clip(content: String) -> SyncMessage {
+    SyncMessage::ClipboardUpdate {
+        content,
+        timestamp: 1,
+    }
+}
+
+/// The clipboard contents that arrive, until there are `count`.
+fn clips(n: &Node, count: usize) -> Vec<String> {
+    let mut got = Vec::new();
+    while got.len() < count {
+        match n.ipc.recv_timeout(Duration::from_secs(10)).unwrap() {
+            IpcMessage::SetClipboard { content, .. } => got.push(content),
+            IpcMessage::PairingResult { .. } => panic!("reported a reconnect as a new pairing"),
+            _ => {}
+        }
+    }
+    got
+}
+
+#[test]
+fn everything_arrives_in_order_over_the_relay() {
+    for (port, both) in [(6265, false), (6267, true)] {
+        let (a, b) = (node(port, None), node(port + 1, None));
+        pair(&a, &b);
+        pair(&b, &a);
+        relay_between(&a, &b);
+        a.pm.reconnect_known_device(b.id.clone());
+        if both {
+            b.pm.reconnect_known_device(a.id.clone());
+        }
+        eventually("session", || session(&a, &b));
+
+        // Many small ones, and one that takes more frames than may be under way.
+        let mut sent: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+        sent.insert(20, "x".repeat(1 << 20));
+        for text in &sent {
+            assert!(a.sync.send_to_peer(&b.id, clip(text.clone())));
+            assert!(b.sync.send_to_peer(&a.id, clip(text.clone())));
+        }
+        assert!(clips(&b, sent.len()) == sent, "a to b, both: {both}");
+        assert!(clips(&a, sent.len()) == sent, "b to a, both: {both}");
+
+        a.pm.disconnect_device(&b.id);
+        eventually("disconnect", || !sessions(&a, &b));
+        a.sync.clear_manual_disconnect(&b.id);
+        a.pm.reconnect_known_device(b.id.clone());
+        eventually("second session", || session(&a, &b));
+        assert!(a.sync.send_to_peer(&b.id, clip("again".into())));
+        assert_eq!(clips(&b, 1), ["again"]);
+    }
+}
+
+#[test]
+fn new_devices_pair_and_sync_over_the_relay() {
+    let (a, b) = (node(6269, None), node(6270, None));
+    relay_between(&a, &b);
+    a.pm.initiate_remote_pairing(b.id.clone());
+    eventually("PINs", || {
+        shown_pin(&a).is_some_and(|p| p.len() == 4) && shown_pin(&a) == shown_pin(&b)
+    });
+    assert!(a.pm.answer_pairing(&b.id, true));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!sessions(&a, &b), "b has not agreed");
+    assert!(b.pm.answer_pairing(&a.id, true));
+    eventually("session", || session(&a, &b));
+    for (n, peer) in [(&a, &b), (&b, &a)] {
+        assert_eq!(
+            saved_key(n, &peer.id),
+            peer.store.get_local_static_key().unwrap()
+        );
+        assert!(n
+            .ipc
+            .drain()
+            .any(|m| matches!(m, IpcMessage::PairingResult { success: true, .. })));
+    }
+}
+
+#[test]
+fn a_slow_peer_is_not_flooded_and_frames_of_other_sessions_are_ignored() {
+    let (a, b) = (node(6271, None), node(6272, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    let frames = relay_between(&a, &b);
+    a.pm.reconnect_known_device(b.id.clone());
+    eventually("session", || session(&a, &b));
+    for frame in [vec![2], vec![2; 9], vec![2; 100]] {
+        a.pm.handle_relay_message(b.id.clone(), frame);
+    }
+    assert!(a.sync.send_to_peer(&b.id, clip("still works".into())));
+    assert_eq!(clips(&b, 1), ["still works"]);
+
+    // From now on nobody confirms anything: b no longer exists for the relay.
+    b.pm.forget_relay_session(&a.id);
+    thread::sleep(Duration::from_millis(500));
+    let before = frames.load(Ordering::SeqCst);
+    assert!(a.sync.send_to_peer(&b.id, clip("x".repeat(2 << 20))));
+    thread::sleep(Duration::from_secs(1));
+    let sent = frames.load(Ordering::SeqCst) - before;
+    assert!((1..=16).contains(&sent), "{sent} frames");
+}
+
+#[test]
+fn a_late_reply_is_not_taken_for_a_request() {
+    let (a, b) = (node(6277, None), node(6278, None));
+    pair(&a, &b);
+    for first in [0, 1, 7] {
+        let mut late = vec![7; 300];
+        late[0] = first;
+        deliver(&a, &b.id, RelaySignal::Noise(late));
+        assert!(a.relay_out.is_empty(), "answered {first}");
+    }
+}
+
+#[test]
+fn asking_right_after_answering_does_not_stop_the_connection() {
+    // Which side gives way depends on the node IDs, so each of them answers once.
+    for port in [6273, 6275] {
+        let (one, other) = (node(port, None), node(port + 1, None));
+        let (a, b) = if (one.id < other.id) == (port == 6273) {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        pair(&a, &b);
+        pair(&b, &a);
+        a.pm.reconnect_known_device(b.id.clone());
+        forward(&a, &b);
+        // As when both auto-reconnect loops run at nearly the same time.
+        b.pm.reconnect_known_device(a.id.clone());
+        relay_between(&a, &b);
+        eventually("session", || session(&a, &b));
+    }
 }
