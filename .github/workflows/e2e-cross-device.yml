@@ -218,9 +218,8 @@ jobs:
             sleep 2
 
             # Run cross-device dual-session test suite under virtual display
-            TAURI_BIN_PATH="src-tauri/target/release/tauri-app" \
-              xvfb-run --auto-servernum \
-              bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log
+            # On one line: the emulator action runs each line in a shell of its own
+            TAURI_BIN_PATH="$PWD/target/release/tauri-app" bash -o pipefail -c 'xvfb-run --auto-servernum bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log'
 
       # P2 Fix: Upload diagnostic logs on failure so engineers can post-mortem
       # the emulator run without re-triggering a full KVM job.
