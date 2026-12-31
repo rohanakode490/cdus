@@ -106,55 +106,6 @@ impl request_response::Codec for MessagePackCodec {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::io::Cursor;
-
-    #[tokio::test]
-    async fn test_message_pack_codec_roundtrip() {
-        let mut codec = MessagePackCodec;
-        let protocol = libp2p::StreamProtocol::new("/test");
-        let msg = SyncMessage::ClipboardUpdate {
-            content: "hello manual test".to_string(),
-            timestamp: 1337,
-        };
-
-        let mut buf = Vec::new();
-        // Test Write
-        {
-            let mut writer = Cursor::new(&mut buf);
-            <MessagePackCodec as libp2p::request_response::Codec>::write_request(
-                &mut codec,
-                &protocol,
-                &mut writer,
-                msg.clone(),
-            )
-            .await
-            .unwrap();
-        }
-
-        // Verify length prefix (4 bytes)
-        assert!(buf.len() > 4);
-        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        assert_eq!(len, buf.len() - 4);
-
-        // Test Read
-        {
-            let mut reader = Cursor::new(&mut buf);
-            let decoded: SyncMessage =
-                <MessagePackCodec as libp2p::request_response::Codec>::read_request(
-                    &mut codec,
-                    &protocol,
-                    &mut reader,
-                )
-                .await
-                .unwrap();
-            assert_eq!(msg, decoded);
-        }
-    }
-}
-
 #[derive(NetworkBehaviour)]
 pub struct CdusBehaviour {
     pub gossipsub: gossipsub::Behaviour,
@@ -629,4 +580,53 @@ fn get_local_pex_records(store: &crate::store::Store) -> Vec<cdus_common::PeerEx
         }
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::io::Cursor;
+
+    #[tokio::test]
+    async fn test_message_pack_codec_roundtrip() {
+        let mut codec = MessagePackCodec;
+        let protocol = libp2p::StreamProtocol::new("/test");
+        let msg = SyncMessage::ClipboardUpdate {
+            content: "hello manual test".to_string(),
+            timestamp: 1337,
+        };
+
+        let mut buf = Vec::new();
+        // Test Write
+        {
+            let mut writer = Cursor::new(&mut buf);
+            <MessagePackCodec as libp2p::request_response::Codec>::write_request(
+                &mut codec,
+                &protocol,
+                &mut writer,
+                msg.clone(),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Verify length prefix (4 bytes)
+        assert!(buf.len() > 4);
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        assert_eq!(len, buf.len() - 4);
+
+        // Test Read
+        {
+            let mut reader = Cursor::new(&mut buf);
+            let decoded: SyncMessage =
+                <MessagePackCodec as libp2p::request_response::Codec>::read_request(
+                    &mut codec,
+                    &protocol,
+                    &mut reader,
+                )
+                .await
+                .unwrap();
+            assert_eq!(msg, decoded);
+        }
+    }
 }
