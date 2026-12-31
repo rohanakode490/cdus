@@ -1540,12 +1540,8 @@ pub fn search(query: String) -> Vec<FfiSearchResult> {
 
 #[uniffi::export]
 pub fn submit_feedback(text: String, attach_logs: bool) {
-    let (node_id, relay_url) = {
-        if let Some(rm) = RELAY_MANAGER.lock().unwrap().as_ref() {
-            (rm.node_id().to_string(), rm.relay_url().to_string())
-        } else {
-            return;
-        }
+    let Some(relay) = RELAY_MANAGER.lock().unwrap().clone() else {
+        return;
     };
 
     let logs_str = if attach_logs {
@@ -1572,34 +1568,13 @@ pub fn submit_feedback(text: String, attach_logs: bool) {
     }
 
     std::thread::spawn(move || {
-        let payload = serde_json::json!({
-            "device_uuid": node_id,
-            "content": text,
-            "logs": logs_str,
-        });
-
-        let url = format!("{}/v1/feedback", relay_url);
-        info!("FFI: Uploading user feedback to {}...", url);
-
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(5))
-            .build();
-
-        match agent.post(&url).send_json(payload) {
-            Ok(resp) if resp.status() == 200 => {
+        info!("FFI: Uploading user feedback...");
+        match relay.send_feedback(&text, &logs_str) {
+            Ok(()) => {
                 info!("FFI: Feedback uploaded successfully.");
                 if let Some(store) = STORE.lock().unwrap().as_ref() {
                     let _ = store
                         .append_audit_log("system", "User feedback uploaded successfully to relay");
-                }
-            }
-            Ok(resp) => {
-                error!("FFI: Failed to upload feedback: status {}", resp.status());
-                if let Some(store) = STORE.lock().unwrap().as_ref() {
-                    let _ = store.append_audit_log(
-                        "system",
-                        &format!("Failed to upload feedback: status {}", resp.status()),
-                    );
                 }
             }
             Err(e) => {

@@ -145,14 +145,28 @@ func (s *SQLiteStore) CountDevices(ctx context.Context) (int, error) {
 	return count, err
 }
 
+// Anyone can make a device key, so uploads are capped by row count.
+// shortcut: a flood pushes real feedback out; add rate limiting if that happens.
+var maxFeedbackRows, maxTelemetryRows = 1000, 10000
+
+func (s *SQLiteStore) keepNewest(ctx context.Context, table string, limit int) error {
+	_, err := s.db.ExecContext(ctx,
+		"DELETE FROM "+table+" WHERE id <= (SELECT MAX(id) FROM "+table+") - ?", limit)
+	return err
+}
+
 func (s *SQLiteStore) SaveFeedback(ctx context.Context, deviceUUID string, content string, logs string) error {
 	query := `INSERT INTO feedback (device_uuid, content, logs, created_at) VALUES (?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query, deviceUUID, content, logs, time.Now())
-	return err
+	if _, err := s.db.ExecContext(ctx, query, deviceUUID, content, logs, time.Now()); err != nil {
+		return err
+	}
+	return s.keepNewest(ctx, "feedback", maxFeedbackRows)
 }
 
 func (s *SQLiteStore) SaveTelemetry(ctx context.Context, deviceUUID string, payload string) error {
 	query := `INSERT INTO telemetry (device_uuid, payload, created_at) VALUES (?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, query, deviceUUID, payload, time.Now())
-	return err
+	if _, err := s.db.ExecContext(ctx, query, deviceUUID, payload, time.Now()); err != nil {
+		return err
+	}
+	return s.keepNewest(ctx, "telemetry", maxTelemetryRows)
 }

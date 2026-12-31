@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -83,5 +85,37 @@ func TestSQLiteStore(t *testing.T) {
 	// Test SaveTelemetry
 	if err := s.SaveTelemetry(ctx, "device-1", `{"crashes": 0, "sync_events": 12}`); err != nil {
 		t.Errorf("failed to save telemetry: %v", err)
+	}
+}
+
+func TestUploadsDoNotGrowForever(t *testing.T) {
+	s, err := NewSQLiteStore(filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	defer func(f, m int) { maxFeedbackRows, maxTelemetryRows = f, m }(maxFeedbackRows, maxTelemetryRows)
+	maxFeedbackRows, maxTelemetryRows = 3, 3
+
+	ctx := context.Background()
+	for i := range 5 {
+		if err := s.SaveFeedback(ctx, "d", strconv.Itoa(i), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveTelemetry(ctx, "d", strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for table, column := range map[string]string{"feedback": "content", "telemetry": "payload"} {
+		var count int
+		var oldest string
+		row := s.db.QueryRow("SELECT COUNT(*), MIN(" + column + ") FROM " + table)
+		if err := row.Scan(&count, &oldest); err != nil {
+			t.Fatal(err)
+		}
+		if count != 3 || oldest != "2" {
+			t.Errorf("%s: kept %d rows from %q, want the newest 3", table, count, oldest)
+		}
 	}
 }

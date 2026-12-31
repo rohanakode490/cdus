@@ -172,3 +172,26 @@ func TestNoTurnSecretNoCredentials(t *testing.T) {
 	d := newDevice()
 	expect(t, "turn", turn(t, relay, &d, d.id), 503)
 }
+
+func TestUploadsMustComeFromTheDeviceTheyName(t *testing.T) {
+	relay := startRelay(t)
+	d, other := newDevice(), newDevice()
+
+	uploads := map[string]string{
+		"/v1/feedback":  `{"device_uuid":"` + d.id + `","content":"hi","logs":""}`,
+		"/v1/telemetry": `{"device_uuid":"` + d.id + `","payload":"{}"}`,
+	}
+	for path, body := range uploads {
+		expect(t, path+" unsigned", call(t, relay, nil, "POST", path, body), 401)
+		expect(t, path+" as another device", call(t, relay, &other, "POST", path, body), 401)
+		expect(t, path+" signed", call(t, relay, &d, "POST", path, body), 200)
+	}
+
+	expect(t, "revoke", revoke(t, relay, &d, d), 200)
+	for path, body := range uploads {
+		expect(t, path+" after revocation", call(t, relay, &d, "POST", path, body), 403)
+	}
+
+	large := `{"device_uuid":"` + other.id + `","payload":"` + strings.Repeat("x", 5000) + `"}`
+	expect(t, "oversized telemetry", call(t, relay, &other, "POST", "/v1/telemetry", large), 413)
+}

@@ -92,8 +92,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/signaling", signed(s.handleSignaling))
 	mux.HandleFunc("GET /v1/turn", signed(s.handleGetTurnCredentials))
 	mux.HandleFunc("GET /stats", s.handleStats)
-	mux.HandleFunc("POST /v1/feedback", s.handleFeedback)
-	mux.HandleFunc("POST /v1/telemetry", s.handleTelemetry)
+	mux.HandleFunc("POST /v1/feedback", signed(s.handleFeedback))
+	mux.HandleFunc("POST /v1/telemetry", signed(s.handleTelemetry))
 	return mux
 }
 
@@ -329,7 +329,7 @@ type feedbackRequest struct {
 	Logs       string `json:"logs"`
 }
 
-func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request, signer string) {
 	var req feedbackRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -338,6 +338,10 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 
 	if req.DeviceUUID == "" || req.Content == "" {
 		http.Error(w, "missing device_uuid or content", http.StatusBadRequest)
+		return
+	}
+
+	if !s.authorize(w, r, signer, req.DeviceUUID) {
 		return
 	}
 
@@ -350,12 +354,15 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// Telemetry is a handful of counters.
+const maxTelemetrySize = 4 << 10
+
 type telemetryRequest struct {
 	DeviceUUID string `json:"device_uuid"`
 	Payload    string `json:"payload"`
 }
 
-func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, signer string) {
 	var req telemetryRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -364,6 +371,14 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 
 	if req.DeviceUUID == "" || req.Payload == "" {
 		http.Error(w, "missing device_uuid or payload", http.StatusBadRequest)
+		return
+	}
+
+	if !s.authorize(w, r, signer, req.DeviceUUID) {
+		return
+	}
+	if len(req.Payload) > maxTelemetrySize {
+		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 

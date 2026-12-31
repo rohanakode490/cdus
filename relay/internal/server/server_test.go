@@ -401,6 +401,7 @@ func TestHandleFeedback(t *testing.T) {
 	body, _ := json.Marshal(reqBody)
 
 	req, _ := http.NewRequest("POST", "/v1/feedback", bytes.NewBuffer(body))
+	req.Header = dev.headers("POST", "/v1/feedback", string(body), time.Now())
 	rr := httptest.NewRecorder()
 
 	srv.Routes().ServeHTTP(rr, req)
@@ -426,6 +427,7 @@ func TestHandleTelemetry(t *testing.T) {
 	body, _ := json.Marshal(reqBody)
 
 	req, _ := http.NewRequest("POST", "/v1/telemetry", bytes.NewBuffer(body))
+	req.Header = dev.headers("POST", "/v1/telemetry", string(body), time.Now())
 	rr := httptest.NewRecorder()
 
 	srv.Routes().ServeHTTP(rr, req)

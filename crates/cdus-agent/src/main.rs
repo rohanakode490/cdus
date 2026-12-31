@@ -157,8 +157,7 @@ fn main() {
 
     // Spawns a background telemetry loop
     let telemetry_store = Arc::clone(&store);
-    let telemetry_relay_url = cli.relay_url.clone();
-    let telemetry_node_id = node_id.clone();
+    let telemetry_relay = relay.clone();
     thread::spawn(move || {
         loop {
             // Check opt-in
@@ -191,20 +190,8 @@ fn main() {
                     "version": env!("CARGO_PKG_VERSION"),
                 });
 
-                let url = format!("{}/v1/telemetry", telemetry_relay_url);
-                debug!("Uploading usage telemetry to {}...", url);
-
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build();
-
-                let payload_str = payload.to_string();
-                let body = serde_json::json!({
-                    "device_uuid": telemetry_node_id,
-                    "payload": payload_str,
-                });
-
-                if let Err(e) = agent.post(&url).send_json(body) {
+                debug!("Uploading usage telemetry...");
+                if let Err(e) = telemetry_relay.send_telemetry(&payload.to_string()) {
                     error!("Error uploading telemetry: {}", e);
                 }
             }
@@ -443,8 +430,7 @@ fn main() {
                                     }
                                 }
                                 IpcMessage::SubmitFeedback { text, attach_logs } => {
-                                    let node_id = relay_ipc.node_id().to_string();
-                                    let relay_url = relay_ipc.relay_url().to_string();
+                                    let relay_upload = relay_ipc.clone();
 
                                     let logs_str = if attach_logs {
                                         match store_clone.get_audit_logs(100) {
@@ -466,38 +452,13 @@ fn main() {
 
                                     let store_cb = Arc::clone(&store_clone);
                                     thread::spawn(move || {
-                                        let payload = serde_json::json!({
-                                            "device_uuid": node_id,
-                                            "content": text,
-                                            "logs": logs_str,
-                                        });
-
-                                        let url = format!("{}/v1/feedback", relay_url);
-                                        info!("Uploading user feedback to {}...", url);
-
-                                        let agent = ureq::AgentBuilder::new()
-                                            .timeout(std::time::Duration::from_secs(5))
-                                            .build();
-
-                                        match agent.post(&url).send_json(payload) {
-                                            Ok(resp) if resp.status() == 200 => {
+                                        info!("Uploading user feedback...");
+                                        match relay_upload.send_feedback(&text, &logs_str) {
+                                            Ok(()) => {
                                                 info!("Feedback uploaded successfully.");
                                                 let _ = store_cb.append_audit_log(
                                                     "system",
                                                     "User feedback uploaded successfully to relay",
-                                                );
-                                            }
-                                            Ok(resp) => {
-                                                error!(
-                                                    "Failed to upload feedback: status {}",
-                                                    resp.status()
-                                                );
-                                                let _ = store_cb.append_audit_log(
-                                                    "system",
-                                                    &format!(
-                                                        "Failed to upload feedback: status {}",
-                                                        resp.status()
-                                                    ),
                                                 );
                                             }
                                             Err(e) => {

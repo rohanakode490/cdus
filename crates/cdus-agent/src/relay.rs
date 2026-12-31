@@ -46,6 +46,9 @@ pub struct RevocationEvent {
     pub revoked_uuid: String,
 }
 
+/// The relay rejects requests over 64 KiB, and JSON escaping adds to the size.
+const MAX_LOG_BYTES: usize = 32 << 10;
+
 #[derive(Clone)]
 pub struct RelayManager {
     node_id: String,
@@ -125,6 +128,40 @@ impl RelayManager {
             request = request.set(name, &value);
         }
         request
+    }
+
+    /// Sends user feedback. `logs` is cut to fit the relay's request limit.
+    pub fn send_feedback(&self, content: &str, logs: &str) -> Result<()> {
+        let mut end = logs.len().min(MAX_LOG_BYTES);
+        while !logs.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.upload(
+            "/v1/feedback",
+            serde_json::json!({
+                "device_uuid": self.node_id,
+                "content": content,
+                "logs": &logs[..end],
+            }),
+        )
+    }
+
+    pub fn send_telemetry(&self, payload: &str) -> Result<()> {
+        self.upload(
+            "/v1/telemetry",
+            serde_json::json!({ "device_uuid": self.node_id, "payload": payload }),
+        )
+    }
+
+    fn upload(&self, path: &str, body: serde_json::Value) -> Result<()> {
+        let body = serde_json::to_vec(&body)?;
+        let request = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .post(&format!("{}{}", self.relay_url, path))
+            .set("Content-Type", "application/json");
+        self.signed(request, path, &body).send_bytes(&body)?;
+        Ok(())
     }
 
     pub fn relay_url(&self) -> &str {
@@ -576,5 +613,43 @@ mod tests {
             .unwrap();
         assert_eq!(headers["X-CDUS-Device"], relay.node_id());
         assert_eq!(relay.revokers(), vec!["friend".to_string()]);
+    }
+
+    #[test]
+    fn test_uploads_are_signed_and_logs_fit_the_relay_limit() {
+        let server = MockServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::init(dir.path()).unwrap());
+        let (node_id, key) = store.get_or_create_identity(dir.path()).unwrap();
+        let relay = RelayManager::new(node_id.clone(), server.base_url(), flume::unbounded().0)
+            .0
+            .with_identity(&key, store);
+
+        let logs = "é".repeat(100_000);
+        let feedback = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/feedback")
+                .header("X-CDUS-Device", &node_id)
+                .header_exists("X-CDUS-Signature")
+                .json_body(serde_json::json!({
+                    "device_uuid": node_id,
+                    "content": "hi",
+                    "logs": "é".repeat(MAX_LOG_BYTES / 2),
+                }));
+            then.status(200);
+        });
+        let telemetry = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/telemetry")
+                .header_exists("X-CDUS-Signature")
+                .json_body(serde_json::json!({ "device_uuid": node_id, "payload": "{}" }));
+            then.status(200);
+        });
+
+        relay.send_feedback("hi", &logs).unwrap();
+        relay.send_telemetry("{}").unwrap();
+
+        feedback.assert();
+        telemetry.assert();
     }
 }
