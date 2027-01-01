@@ -154,8 +154,8 @@ export async function runComprehensiveE2ETest(port = 4444, binaryPath: string): 
 if (import.meta.main) {
   let binaryPath = process.env.TAURI_BIN_PATH;
   if (!binaryPath) {
-    const releasePath = resolve(process.cwd(), 'src-tauri/target/release/tauri-app');
-    const debugPath = resolve(process.cwd(), 'src-tauri/target/debug/tauri-app');
+    const releasePath = resolve(process.cwd(), 'src-tauri/target/release/cdus-desktop');
+    const debugPath = resolve(process.cwd(), 'src-tauri/target/debug/cdus-desktop');
     if (existsSync(releasePath)) {
       binaryPath = releasePath;
     } else if (existsSync(debugPath)) {

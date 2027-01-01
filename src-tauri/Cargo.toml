@@ -1,12 +1,12 @@
 [package]
-name = "tauri-app"
-version = "0.2.2"
+name = "cdus-desktop"
+version = "0.2.3"
 description = "CDUS Desktop Application"
 authors = ["CDUS Team"]
 edition = "2021"
 
 [lib]
-name = "tauri_app_lib"
+name = "cdus_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

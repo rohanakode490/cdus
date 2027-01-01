@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "tauri-app",
-  "version": "0.2.2",
-  "identifier": "com.rohanakode.tauri-app",
+  "productName": "CDUS",
+  "version": "0.2.3",
+  "identifier": "com.rohanakode.cdus",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "tauri-app",
+        "title": "CDUS",
         "width": 800,
         "height": 600
       }
@@ -26,6 +26,13 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "linux": {
+      "deb": {
+        "provides": ["tauri-app"],
+        "conflicts": ["tauri-app"],
+        "replaces": ["tauri-app"]
+      }
+    },
     "externalBin": [
       "binaries/cdus-agent"
     ],

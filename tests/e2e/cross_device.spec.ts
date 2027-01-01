@@ -162,10 +162,10 @@ async function runCrossDeviceE2ESuite() {
   let appPath = process.env.TAURI_BIN_PATH;
   if (!appPath) {
     const candidates = [
-      resolve(process.cwd(), 'src-tauri/target/release/tauri-app'),
-      resolve(process.cwd(), 'src-tauri/target/release/tauri-app.exe'),
-      resolve(process.cwd(), 'src-tauri/target/debug/tauri-app'),
-      resolve(process.cwd(), 'src-tauri/target/debug/tauri-app.exe'),
+      resolve(process.cwd(), 'src-tauri/target/release/cdus-desktop'),
+      resolve(process.cwd(), 'src-tauri/target/release/cdus-desktop.exe'),
+      resolve(process.cwd(), 'src-tauri/target/debug/cdus-desktop'),
+      resolve(process.cwd(), 'src-tauri/target/debug/cdus-desktop.exe'),
     ];
     appPath = candidates.find((c) => existsSync(c));
   }
