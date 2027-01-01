@@ -217,7 +217,7 @@ jobs:
             # On one line: the emulator action runs each line in a shell of its own.
             mkdir -p /tmp/e2e-logs
             # No session bus: its desktop portal never answers there, which hangs the app at start.
-            DBUS_SESSION_BUS_ADDRESS=disabled: TAURI_BIN_PATH="$PWD/target/release/tauri-app" xvfb-run --auto-servernum bash -o pipefail -c 'tauri-driver --port 4444 > /tmp/e2e-logs/tauri-driver.log 2>&1 & sleep 2; bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log'
+            DBUS_SESSION_BUS_ADDRESS=disabled: TAURI_BIN_PATH="$PWD/target/release/cdus-desktop" xvfb-run --auto-servernum bash -o pipefail -c 'tauri-driver --port 4444 > /tmp/e2e-logs/tauri-driver.log 2>&1 & sleep 2; bun run test:e2e:cross-device 2>&1 | tee /tmp/e2e-logs/suite-output.log'
 
       # P2 Fix: Upload diagnostic logs on failure so engineers can post-mortem
       # the emulator run without re-triggering a full KVM job.

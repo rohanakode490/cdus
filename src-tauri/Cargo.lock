@@ -3414,7 +3414,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-app"
+name = "cdus-desktop"
 version = "0.1.0"
 dependencies = [
  "serde",

@@ -52,7 +52,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run Tests
-        run: cargo test --workspace --exclude tauri-app
+        run: cargo test --workspace --exclude cdus-desktop
 
   # =========================================================================
   # 2. GO RELAY VALIDATION & DEPLOYMENT
@@ -261,13 +261,8 @@ jobs:
       - name: Build Tauri Desktop Bundle
         env:
           CI: "true"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            bun run tauri build
-          else
-            bun run tauri build --no-sign -c '{"bundle":{"createUpdaterArtifacts":false}}'
-          fi
+        # Only releases are signed.
+        run: bun run tauri build --no-sign -c '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Discover & Collect Installers
         run: |

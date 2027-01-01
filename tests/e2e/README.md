@@ -60,12 +60,12 @@ cargo install tauri-driver
 3. **Execute the test suite with the path to the built binary:**
    ```bash
    # On Linux:
-   TAURI_BIN_PATH="../../src-tauri/target/release/tauri-app" bun run test:e2e
+   TAURI_BIN_PATH="../../src-tauri/target/release/cdus-desktop" bun run test:e2e
 
    # On Windows:
-   set TAURI_BIN_PATH=..\..\src-tauri\target\release\tauri-app.exe
+   set TAURI_BIN_PATH=..\..\src-tauri\target\release\cdus-desktop.exe
    bun run test:e2e
 
    # On macOS:
-   TAURI_BIN_PATH="../../src-tauri/target/release/bundle/macos/tauri-app.app/Contents/MacOS/tauri-app" bun run test:e2e
+   TAURI_BIN_PATH="../../src-tauri/target/release/bundle/macos/CDUS.app/Contents/MacOS/cdus-desktop" bun run test:e2e
    ```
