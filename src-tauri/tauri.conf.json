@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "tauri-app",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "identifier": "com.rohanakode.tauri-app",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -42,7 +42,7 @@
       "active": true,
       "pubkey": "dW51c2VkX2Zvcl9ub3dfYnV0X3JlcXVpcmVkX2J5X3NjaGVtYV9zaWduZXI=",
       "endpoints": [
-        "https://raw.githubusercontent.com/rohanakode/cdus/main/updater.json"
+        "https://github.com/rohanakode490/cdus/releases/latest/download/latest.json"
       ]
     }
   }

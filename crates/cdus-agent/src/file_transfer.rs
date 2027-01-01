@@ -291,12 +291,13 @@ async fn read_frame(reader: &mut (impl futures::AsyncRead + Unpin)) -> std::io::
     Ok(data)
 }
 
-pub struct Libp2pFileStream {
+/// A transfer's messages, passed on by a libp2p stream or a relay session.
+pub struct ChannelFileStream {
     pub tx: Sender<FileMessage>,
     pub rx: Receiver<FileMessage>,
 }
 
-impl Libp2pFileStream {
+impl ChannelFileStream {
     pub fn new(stream: libp2p::Stream, runtime: &tokio::runtime::Handle) -> Self {
         let (in_tx, in_rx) = flume::unbounded::<FileMessage>();
         let (out_tx, out_rx) = flume::unbounded::<FileMessage>();
@@ -368,21 +369,21 @@ impl Libp2pFileStream {
             info!("Libp2pWorker: background tasks completed");
         });
 
-        Libp2pFileStream {
+        ChannelFileStream {
             tx: in_tx,
             rx: out_rx,
         }
     }
 }
 
-impl FileStream for Libp2pFileStream {
+impl FileStream for ChannelFileStream {
     fn write_message(&mut self, msg: &FileMessage) -> Result<()> {
         match msg {
             FileMessage::Chunk(ref c) => debug!(
-                "Libp2pStream: queueing Chunk(index={}, offset={})",
+                "FileStream: queueing Chunk(index={}, offset={})",
                 c.chunk_index, c.byte_offset
             ),
-            _ => debug!("Libp2pStream: queueing message {:?}", msg),
+            _ => debug!("FileStream: queueing message {:?}", msg),
         }
         self.tx
             .send(msg.clone())
@@ -390,24 +391,24 @@ impl FileStream for Libp2pFileStream {
     }
 
     fn read_message(&mut self) -> Result<FileMessage> {
-        debug!("Libp2pStream: waiting to read message from channel...");
+        debug!("FileStream: waiting to read message from channel...");
         let msg = self
             .rx
             .recv()
             .map_err(|e| anyhow!("Failed to read from worker: {}", e))?;
         match msg {
             FileMessage::Chunk(ref c) => debug!(
-                "Libp2pStream: received Chunk(index={}, offset={}) from channel",
+                "FileStream: received Chunk(index={}, offset={}) from channel",
                 c.chunk_index, c.byte_offset
             ),
-            _ => debug!("Libp2pStream: received message: {:?}", msg),
+            _ => debug!("FileStream: received message: {:?}", msg),
         }
         Ok(msg)
     }
 
     fn read_message_timeout(&mut self, timeout: Duration) -> Result<FileMessage> {
         debug!(
-            "Libp2pStream: waiting to read message from channel (timeout={:?})...",
+            "FileStream: waiting to read message from channel (timeout={:?})...",
             timeout
         );
         let msg = self.rx.recv_timeout(timeout).map_err(|e| match e {
@@ -416,12 +417,64 @@ impl FileStream for Libp2pFileStream {
         })?;
         match msg {
             FileMessage::Chunk(ref c) => debug!(
-                "Libp2pStream: received Chunk(index={}, offset={}) from channel",
+                "FileStream: received Chunk(index={}, offset={}) from channel",
                 c.chunk_index, c.byte_offset
             ),
-            _ => debug!("Libp2pStream: received message: {:?}", msg),
+            _ => debug!("FileStream: received message: {:?}", msg),
         }
         Ok(msg)
+    }
+}
+
+/// Largest file that goes through the relay, a small server that all devices share.
+pub const MAX_RELAY_FILE: u64 = 100 << 20;
+
+/// The transfers inside one relay session, told apart by their ID.
+pub(crate) struct RelayFiles {
+    out: Sender<FileMessage>,
+    streams: Mutex<HashMap<String, Sender<FileMessage>>>,
+}
+
+impl RelayFiles {
+    /// Also returns what the session has to send. It takes the next message only when it
+    /// can send it, so a cancelled transfer leaves little behind.
+    pub(crate) fn new() -> (Arc<Self>, Receiver<FileMessage>) {
+        let (out, waiting) = flume::bounded(2);
+        let streams = Mutex::default();
+        (Arc::new(Self { out, streams }), waiting)
+    }
+
+    /// Replaces an earlier run of the same transfer, which then ends.
+    pub(crate) fn open(&self, transfer_id: &str) -> ChannelFileStream {
+        let (tx, rx) = flume::unbounded();
+        let mut streams = self.streams.lock();
+        streams.retain(|_, tx| !tx.is_disconnected());
+        streams.insert(transfer_id.to_string(), tx);
+        ChannelFileStream {
+            tx: self.out.clone(),
+            rx,
+        }
+    }
+
+    /// Hands a message to its transfer. Returns the stream of a transfer that it starts.
+    pub(crate) fn deliver(&self, msg: FileMessage) -> Option<ChannelFileStream> {
+        let transfer_id = msg.transfer_id().to_string();
+        let started = matches!(msg, FileMessage::Request(_)).then(|| self.open(&transfer_id));
+        let ending = matches!(msg, FileMessage::Cancel { .. } | FileMessage::Error(_));
+        let streams = self.streams.lock();
+        let gone = streams
+            .get(&transfer_id)
+            .is_none_or(|tx| tx.send(msg).is_err());
+        if gone && !ending {
+            // It ended here without a word. The session must not wait, hence `try_send`.
+            let _ = self.out.try_send(FileMessage::Cancel { transfer_id });
+        }
+        started
+    }
+
+    /// Ends all transfers. The session has to drop its receiver first.
+    pub(crate) fn close(&self) {
+        self.streams.lock().clear();
     }
 }
 

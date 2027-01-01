@@ -454,6 +454,18 @@ pub enum FileMessage {
 }
 
 impl FileMessage {
+    pub fn transfer_id(&self) -> &str {
+        match self {
+            Self::Request(m) => &m.transfer_id,
+            Self::Acceptance(m) => &m.transfer_id,
+            Self::Chunk(m) => &m.transfer_id,
+            Self::Ack(m) => &m.transfer_id,
+            Self::Complete(m) => &m.transfer_id,
+            Self::Error(m) => &m.transfer_id,
+            Self::Cancel { transfer_id } => transfer_id,
+        }
+    }
+
     pub fn to_vec(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
         rmp_serde::to_vec(self)
     }

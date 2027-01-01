@@ -48,4 +48,4 @@ Install the native APK from GitHub Releases or deploy through your mobile device
 ## 3. Verifying Synchronization
 
 - **Clipboard:** Copy text or an image on your laptop. The content appears immediately in the clipboard history of your phone.
-- **File Transfer:** Drag any file into the CDUS window or drop zone. Files transfer directly over LAN sockets with BLAKE3 chunk hashing for verified integrity.
+- **File Transfer:** Drag any file into the CDUS window or drop zone. Files transfer directly over LAN sockets with BLAKE3 chunk hashing for verified integrity. On separate networks, files up to 100 MB go through the encrypted relay.

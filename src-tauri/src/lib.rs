@@ -230,6 +230,17 @@ fn spawn_cdus_agent(app: &tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn stop_agent(app: tauri::AppHandle) {
+    if let Some(daemon_child) = app.try_state::<DaemonChild>() {
+        let mut lock = daemon_child.0.lock().unwrap();
+        if let Some(mut child) = lock.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[tauri::command]
 fn ping_agent(app: tauri::AppHandle) -> Result<String, String> {
     if check_agent_online() || spawn_cdus_agent(&app) {
         Ok("Pong".to_string())
@@ -824,13 +835,7 @@ pub fn run() {
                 .on_menu_event(|app, event| {
                     let id = event.id.as_ref();
                     if id == "quit" {
-                        if let Some(daemon_child) = app.try_state::<DaemonChild>() {
-                            let mut lock = daemon_child.0.lock().unwrap();
-                            if let Some(mut child) = lock.take() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                            }
-                        }
+                        stop_agent(app.clone());
                         app.exit(0);
                     } else if id == "show_main" {
                         if let Some(window) = app.get_webview_window("main") {
@@ -1077,6 +1082,7 @@ pub fn run() {
             set_telemetry_opt_in,
             get_telemetry_opt_in,
             ping_agent,
+            stop_agent,
             set_clipboard,
             get_clipboard_history,
             delete_clipboard_item,
@@ -1126,13 +1132,7 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(daemon_child) = app_handle.try_state::<DaemonChild>() {
-                    let mut lock = daemon_child.0.lock().unwrap();
-                    if let Some(mut child) = lock.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
+                stop_agent(app_handle.clone());
             }
         });
 }

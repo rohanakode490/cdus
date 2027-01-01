@@ -20,9 +20,11 @@ import androidx.compose.ui.unit.dp
 import android.os.Build
 import android.content.Context
 import androidx.core.content.ContextCompat
+import io.cdus.app.BuildConfig
 import io.cdus.app.service.SyncService
 import android.content.SharedPreferences
 import io.cdus.app.utils.Logger
+import io.cdus.app.utils.Updater
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
@@ -421,6 +423,44 @@ fun SettingsScreen() {
                     ) {
                         Text("Configure Synced Apps")
                     }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp)),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                var updateStatus by remember { mutableStateOf("Installed: version ${BuildConfig.VERSION_NAME}") }
+                Text(text = "App Update", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = updateStatus,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = {
+                        updateStatus = "Checking for updates..."
+                        coroutineScope.launch(Dispatchers.IO) {
+                            updateStatus = try {
+                                if (Updater.check()) "A new version is available." else "CDUS is up to date."
+                            } catch (e: Exception) {
+                                Logger.w("Could not check for updates: ${e.message}")
+                                "Could not check for updates. Are you online?"
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Check for Updates")
                 }
             }
         }

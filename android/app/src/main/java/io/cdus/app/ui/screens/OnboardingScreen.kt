@@ -216,7 +216,7 @@ fun ConnectStep() {
         Spacer(Modifier.height(12.dp))
         
         Text(
-            text = "Files travel directly over your local Wi-Fi. On separate networks, your clipboard, notes and notifications sync through an encrypted relay.",
+            text = "Files travel directly over your local Wi-Fi. On separate networks, your clipboard, notes, notifications and files up to 100 MB go through an encrypted relay.",
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.outline,

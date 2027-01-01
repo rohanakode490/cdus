@@ -23,6 +23,7 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+use crate::file_transfer::{FileStream, MAX_RELAY_FILE};
 use crate::libp2p_manager::Libp2pManager;
 use crate::notes::{AutomergeNote, NoteSync, NoteSyncOutcome};
 use crate::pairing::{initial_clipboard, ActivePairingState, PairingManager, SyncManager};
@@ -103,6 +104,31 @@ pub fn message_kind(msg: &IpcMessage) -> String {
 /// nothing says any more whether it was local-only.
 pub(crate) fn may_share_clipboard(store: &Store, content: &str) -> bool {
     store.sync_enabled() && matches!(store.local_only_flag(content), Ok(Some(false)))
+}
+
+/// How to send a file to this peer: directly if possible, as that is faster and takes any size.
+pub(crate) fn open_file_stream(
+    libp2p_manager: &Libp2pManager,
+    sync_manager: &SyncManager,
+    node_id: &str,
+    transfer_id: &str,
+    total_bytes: u64,
+) -> anyhow::Result<Box<dyn FileStream>> {
+    let peer = node_id.parse()?;
+    let relay = sync_manager.relay_files(node_id);
+    // Dialling a peer that only the relay reaches takes long to fail.
+    let relay_first = total_bytes <= MAX_RELAY_FILE && !sync_manager.reaches_directly(&peer);
+    if let (Some(relay), true) = (&relay, relay_first) {
+        return Ok(Box::new(relay.open(transfer_id)));
+    }
+    match (libp2p_manager.open_file_stream(peer), relay) {
+        (Ok(stream), _) => Ok(Box::new(stream)),
+        (Err(_), Some(_)) if total_bytes > MAX_RELAY_FILE => Err(anyhow::anyhow!(
+            "Files over 100 MB can only be sent when both devices are on the same Wi-Fi"
+        )),
+        (Err(_), Some(relay)) => Ok(Box::new(relay.open(transfer_id))),
+        (Err(e), None) => Err(e),
+    }
 }
 
 fn share_clipboard(store: &Store, sync_manager: &SyncManager, content: String, timestamp: u64) {
@@ -447,10 +473,6 @@ pub fn daemon_loop(
                         continue;
                     }
 
-                    if !picked && store.is_current_local_only().unwrap_or(false) {
-                        info!("Ignoring remote clipboard update: current local clipboard item is marked local-only");
-                        continue;
-                    }
                     if !picked && store.is_content_local_only(&content).unwrap_or(false) {
                         info!("Ignoring remote clipboard update: incoming content is marked local-only");
                         continue;
@@ -569,6 +591,10 @@ pub fn daemon_loop(
                                 error!("Clipboard not available in daemon loop");
                             }
                         }
+                        if picked {
+                            share_clipboard(&store, &sync_manager, content.clone(), timestamp);
+                        }
+
                         broadcast_event(IpcMessage::SetClipboard {
                             content,
                             timestamp,
@@ -744,6 +770,7 @@ pub fn daemon_loop(
                     let path_buf = std::path::PathBuf::from(path);
                     let store_clone = Arc::clone(&store);
                     let libp2p_manager_clone = Arc::clone(&libp2p_manager);
+                    let sync_manager = Arc::clone(&sync_manager);
                     let transfer_manager = libp2p_manager_clone.get_transfer_manager();
 
                     thread::spawn(move || {
@@ -787,30 +814,32 @@ pub fn daemon_loop(
                             return;
                         }
 
-                        if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                            match libp2p_manager_clone.open_file_stream(peer_id) {
-                                Ok(wrapped_stream) => {
-                                    if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
-                                        Box::new(wrapped_stream),
-                                        store_clone,
-                                        transfer_id,
-                                        transfer_manager,
-                                    ) {
-                                        error!("File transfer failed: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Failed to open stream to {}: {}", peer_id, e);
-                                    let _ = transfer_manager.progress_tx.send(
-                                        cdus_common::ProgressEvent::Failed {
-                                            transfer_id: transfer_id.clone(),
-                                            reason: format!("Connection failed: {}", e),
-                                        },
-                                    );
+                        match open_file_stream(
+                            &libp2p_manager_clone,
+                            &sync_manager,
+                            &node_id,
+                            &transfer_id,
+                            total_bytes,
+                        ) {
+                            Ok(stream) => {
+                                if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
+                                    stream,
+                                    store_clone,
+                                    transfer_id,
+                                    transfer_manager,
+                                ) {
+                                    error!("File transfer failed: {}", e);
                                 }
                             }
-                        } else {
-                            error!("Invalid PeerId: {}", node_id);
+                            Err(e) => {
+                                error!("Failed to open stream to {}: {}", node_id, e);
+                                let _ = transfer_manager.progress_tx.send(
+                                    cdus_common::ProgressEvent::Failed {
+                                        transfer_id: transfer_id.clone(),
+                                        reason: format!("Connection failed: {}", e),
+                                    },
+                                );
+                            }
                         }
                     });
                 }
@@ -818,6 +847,7 @@ pub fn daemon_loop(
                     let total_bytes = 1024 * 1024 * 1024; // 1GB
                     let store_clone = Arc::clone(&store);
                     let libp2p_manager_clone = Arc::clone(&libp2p_manager);
+                    let sync_manager = Arc::clone(&sync_manager);
                     let transfer_manager = libp2p_manager_clone.get_transfer_manager();
 
                     thread::spawn(move || {
@@ -838,30 +868,32 @@ pub fn daemon_loop(
                             return;
                         }
 
-                        if let Ok(peer_id) = node_id.parse::<libp2p::PeerId>() {
-                            match libp2p_manager_clone.open_file_stream(peer_id) {
-                                Ok(wrapped_stream) => {
-                                    if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
-                                        Box::new(wrapped_stream),
-                                        store_clone,
-                                        transfer_id,
-                                        transfer_manager,
-                                    ) {
-                                        error!("Benchmark transfer failed: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Failed to open benchmark stream to {}: {}", peer_id, e);
-                                    let _ = transfer_manager.progress_tx.send(
-                                        cdus_common::ProgressEvent::Failed {
-                                            transfer_id: transfer_id.clone(),
-                                            reason: format!("Connection failed: {}", e),
-                                        },
-                                    );
+                        match open_file_stream(
+                            &libp2p_manager_clone,
+                            &sync_manager,
+                            &node_id,
+                            &transfer_id,
+                            total_bytes,
+                        ) {
+                            Ok(stream) => {
+                                if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
+                                    stream,
+                                    store_clone,
+                                    transfer_id,
+                                    transfer_manager,
+                                ) {
+                                    error!("Benchmark transfer failed: {}", e);
                                 }
                             }
-                        } else {
-                            error!("Invalid PeerId for benchmark: {}", node_id);
+                            Err(e) => {
+                                error!("Failed to open benchmark stream to {}: {}", node_id, e);
+                                let _ = transfer_manager.progress_tx.send(
+                                    cdus_common::ProgressEvent::Failed {
+                                        transfer_id: transfer_id.clone(),
+                                        reason: format!("Connection failed: {}", e),
+                                    },
+                                );
+                            }
                         }
                     });
                 }
@@ -896,6 +928,7 @@ pub fn daemon_loop(
                 IpcMessage::ResumeFileTransfer { transfer_id } => {
                     let store_clone = Arc::clone(&store);
                     let libp2p_manager_clone = Arc::clone(&libp2p_manager);
+                    let sync_manager = Arc::clone(&sync_manager);
                     let transfer_manager = libp2p_manager.get_transfer_manager();
                     let progress_tx = transfer_manager.progress_tx.clone();
                     let failed_id = transfer_id.clone();
@@ -918,15 +951,16 @@ pub fn daemon_loop(
                         continue;
                     }
                     thread::spawn(move || {
-                        let stream = record
-                            .peer_node_id
-                            .parse::<libp2p::PeerId>()
-                            .map_err(anyhow::Error::from)
-                            .and_then(|peer_id| libp2p_manager_clone.open_file_stream(peer_id));
-                        match stream {
+                        match open_file_stream(
+                            &libp2p_manager_clone,
+                            &sync_manager,
+                            &record.peer_node_id,
+                            &transfer_id,
+                            record.total_bytes as u64,
+                        ) {
                             Ok(stream) => {
                                 if let Err(e) = crate::file_transfer::handle_outgoing_transfer(
-                                    Box::new(stream),
+                                    stream,
                                     store_clone,
                                     transfer_id,
                                     transfer_manager,

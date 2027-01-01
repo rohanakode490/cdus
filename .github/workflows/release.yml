@@ -64,6 +64,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # A wrong version would offer the same update again and again.
+      - name: Check that the app has the version of the tag
+        env:
+          TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json | tr -d '\r')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::src-tauri/tauri.conf.json says $version, but the tag is $TAG."
+            exit 1
+          fi
+
       - name: Install Linux Build Dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -105,17 +116,20 @@ jobs:
         env:
           CI: "true"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            bun run tauri build
+          if [ -n "$TAURI_UPDATER_PUBKEY" ]; then
+            bun run tauri build -c "{\"plugins\":{\"updater\":{\"pubkey\":\"$TAURI_UPDATER_PUBKEY\"}}}"
           else
+            echo "::warning::The variable TAURI_UPDATER_PUBKEY is not set, so this version cannot update itself."
             bun run tauri build --no-sign -c '{"bundle":{"createUpdaterArtifacts":false}}'
           fi
 
       - name: Discover & Collect Installers
         run: |
           mkdir -p dist-release
-          find target src-tauri/target -path "*/bundle/*" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp -v {} dist-release/ \; || true
+          find target src-tauri/target -path "*/bundle/*" -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.app.tar.gz" -o -name "*.sig" \) -exec cp -v {} dist-release/ \; || true
           ls -la dist-release/
 
       - name: Upload Release Assets
@@ -129,6 +143,38 @@ jobs:
           files: dist-release/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Installed desktop apps read latest.json to find their update.
+  update-manifest:
+    name: Desktop Update Manifest
+    needs: desktop-release
+    if: vars.TAURI_UPDATER_PUBKEY != ''
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag_name || github.ref_name }}
+    steps:
+      - name: Publish latest.json
+        run: |
+          gh release download "$TAG" -p '*.sig' -D sigs
+          platforms='{}'
+          add() {
+            local sig=(sigs/$2.sig)
+            [ -f "${sig[0]}" ] || { echo "::error::No signature for $1"; exit 1; }
+            local name=$(basename "${sig[0]}" .sig)
+            platforms=$(jq --arg key "$1" --rawfile signature "${sig[0]}" \
+              --arg url "https://github.com/$GH_REPO/releases/download/$TAG/$name" \
+              '.[$key] = {$signature, $url}' <<< "$platforms")
+          }
+          add linux-x86_64-deb '*.deb'
+          add linux-x86_64 '*.AppImage'
+          add windows-x86_64-msi '*.msi'
+          add windows-x86_64 '*.exe'
+          add darwin-aarch64 '*.app.tar.gz'
+          jq -n --arg version "${TAG#v}" --argjson platforms "$platforms" '{$version, $platforms}' > latest.json
+          cat latest.json
+          gh release upload "$TAG" latest.json --clobber
 
   # =========================================================================
   # 2. ANDROID APK BUILDER

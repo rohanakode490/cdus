@@ -559,16 +559,21 @@ fn local_only_items_can_be_picked_and_stay_here() {
     a.store.mark_event_local_only_by_hash(&hash, true).unwrap();
     peer.drain();
 
+    // Picking an item from the history is a copy like any other.
     a.handle(vec![received("public", 2, "Local")]);
     assert_eq!(a.history(), ["public", "secret"]);
+    assert!(matches!(
+        peer.try_recv(),
+        Ok(SyncMessage::ClipboardUpdate { content, .. }) if content == "public"
+    ));
     a.handle(vec![received("secret", 3, "Local")]);
     assert_eq!(a.history(), ["secret", "public"]);
+
+    // A later copy on a peer arrives, and the item stays private.
+    a.handle(vec![received("theirs", crate::now_ms() + 1, "Remote")]);
+    assert_eq!(a.history(), ["theirs", "secret", "public"]);
     assert!(a.store.is_content_local_only("secret").unwrap());
     assert!(peer.is_empty(), "sent: {:?}", peer.try_recv());
-
-    // A peer still cannot replace it.
-    a.handle(vec![received("theirs", 4, "Remote")]);
-    assert_eq!(a.history(), ["secret", "public"]);
 }
 
 #[test]
@@ -637,4 +642,17 @@ fn a_disconnected_device_can_be_revoked() {
     assert_eq!(peer.try_recv(), Ok(SyncMessage::Disconnect));
     a.handle(vec![IpcMessage::RevokeDevice { uuid: a.id.clone() }]);
     assert!(a.store.get_paired_devices().unwrap().is_empty());
+}
+
+#[test]
+fn a_file_for_a_device_out_of_reach_says_what_to_do() {
+    let a = engine();
+    let away = engine().lm.get_peer_id();
+    a.start();
+    a.store
+        .add_paired_device(&away.to_string(), "Phone", None)
+        .unwrap();
+    let error = || a.lm.open_file_stream(away).err().unwrap().to_string();
+    eventually("stream control", || !error().contains("not initialized"));
+    assert!(error().contains("cannot be reached"), "{}", error());
 }

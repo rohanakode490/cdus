@@ -97,6 +97,14 @@ APKs from earlier releases were signed with a debug key: uninstall them before y
 ### Releasing
 Push a tag like `v1.2.3`; Android's version code is derived from it. `release.yml` signs the APK with the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`, and builds in the relay address from the repository variable `CDUS_RELAY_URL`. Keep a backup of the keystore: without it, installed apps cannot be updated.
 
+The tag must match the version in `src-tauri/tauri.conf.json`. Desktop apps only update themselves if they were built with an update key. Create it once, and back it up like the keystore:
+```bash
+bun run tauri signer generate -w ~/cdus-updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/cdus-updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+gh variable set TAURI_UPDATER_PUBKEY < ~/cdus-updater.key.pub
+```
+
 ---
 
 ## 3. Usage & Troubleshooting
@@ -115,4 +123,5 @@ If a device shows an `unknown` ID in the list, it means it was paired with an ol
 
 ### File Transfers
 - Use the **"Send File"** button in the **Devices** tab next to a specific online device.
+- On separate networks, files up to 100 MB go through the relay. Larger files need the same Wi-Fi.
 - Received files on Android are automatically moved to the public **Downloads** folder.

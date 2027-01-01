@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
 import { check } from "@tauri-apps/plugin-updater";
@@ -694,7 +694,7 @@ function filterAndRenderClipboard() {
     const deleteBtn = itemEl.querySelector(".delete-btn");
     deleteBtn?.addEventListener("click", async (e) => {
       e.stopPropagation();
-      if (confirm("Delete this item from history?")) {
+      if (await ask("Delete this item from history?")) {
         try {
           await invoke("delete_clipboard_item", { id: item.id });
           clipboardHistory = clipboardHistory.filter(i => i.id !== item.id);
@@ -963,7 +963,7 @@ function renderFiles() {
 
       itemEl.querySelector(".delete-file-btn")?.addEventListener("click", async (e) => {
         e.stopPropagation();
-        if (confirm("Are you sure you want to permanently delete this file from your disk?")) {
+        if (await ask("Are you sure you want to permanently delete this file from your disk?")) {
           try {
             await invoke("delete_file_permanently", { transferId: transfer.transferId });
           } catch (err) {
@@ -1194,7 +1194,7 @@ async function renderPairedDevices() {
 }
 
 async function unpairDevice(id: string) {
-  if (confirm("Are you sure you want to unpair this device?")) {
+  if (await ask("Are you sure you want to unpair this device?")) {
     try {
       await invoke("unpair_device", { nodeId: id });
       renderPairedDevices();
@@ -1206,7 +1206,7 @@ async function unpairDevice(id: string) {
 
 async function revokeDevice(id: string, name: string) {
   if (
-    confirm(
+    await ask(
       `Are you sure you want to revoke and lock out "${name}"?\n\nThis will permanently invalidate its relay credentials, kick it from the mesh network, and remove it from paired devices.`
     )
   ) {
@@ -1414,7 +1414,7 @@ window.addEventListener("DOMContentLoaded", () => {
   initOnboarding();
 
   document.querySelector("#clear-audit-btn")?.addEventListener("click", async () => {
-    if (confirm("Are you sure you want to clear all audit logs?")) {
+    if (await ask("Are you sure you want to clear all audit logs?")) {
       try {
         await invoke("clear_audit_logs");
         renderAuditLogs();
@@ -1439,7 +1439,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   document.querySelector("#clear-history-btn")?.addEventListener("click", async () => {
-    if (confirm("Are you sure you want to clear all clipboard history?")) {
+    if (await ask("Are you sure you want to clear all clipboard history?")) {
       try {
         await invoke("clear_clipboard_history");
         clipboardHistory = [];
@@ -1465,7 +1465,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   document.querySelector("#clear-file-history-btn")?.addEventListener("click", async () => {
-    if (confirm("Are you sure you want to clear all file transfer history?")) {
+    if (await ask("Are you sure you want to clear all file transfer history?")) {
       try {
         await invoke("clear_finished_transfers");
         transfers.forEach((transfer, hash) => {
@@ -1568,10 +1568,10 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   document.querySelector("#delete-note-btn")?.addEventListener("click", async () => {
-    if (!currentSelectedNoteId) return;
-    const confirmDelete = confirm("Are you sure you want to delete this note?");
-    if (!confirmDelete) return;
     const docId = currentSelectedNoteId;
+    if (!docId) return;
+    const confirmDelete = await ask("Are you sure you want to delete this note?");
+    if (!confirmDelete) return;
     try {
       await invoke("delete_note", { docId });
       allNotes = allNotes.filter(n => n.doc_id !== docId);
@@ -2227,26 +2227,7 @@ window.addEventListener("DOMContentLoaded", () => {
   // Check for updates on startup
   checkForUpdates();
 
-  document.querySelector("#check-update-btn")?.addEventListener("click", async () => {
-    const statusEl = document.querySelector("#update-status");
-    if (statusEl) statusEl.textContent = "Checking for updates...";
-    try {
-      const update = await check();
-      if (update) {
-        if (statusEl) statusEl.textContent = `Update available: version ${update.version}`;
-        if (confirm(`A new version ${update.version} is available. Would you like to install it now and restart?`)) {
-          if (statusEl) statusEl.textContent = "Downloading and installing...";
-          await update.downloadAndInstall();
-          await relaunch();
-        }
-      } else {
-        if (statusEl) statusEl.textContent = "Application is up to date.";
-      }
-    } catch (err) {
-      console.error("Failed to check for updates:", err);
-      if (statusEl) statusEl.textContent = "Failed to check for updates.";
-    }
-  });
+  document.querySelector("#check-update-btn")?.addEventListener("click", checkForUpdates);
 
   // --- Global Spotlight Search ---
   function openSearch() {
@@ -2835,22 +2816,34 @@ window.addEventListener("DOMContentLoaded", () => {
 });
 
 async function checkForUpdates() {
+  const showStatus = (text: string) => {
+    const statusEl = document.querySelector("#update-status");
+    if (statusEl) statusEl.textContent = text;
+  };
+  let accepted = false;
   try {
-    console.log("Checking for updates...");
+    showStatus("Checking for updates...");
     const update = await check();
-    if (update) {
-      console.log(`Update found: version ${update.version} (current: ${update.currentVersion})`);
-      if (confirm(`A new version ${update.version} is available. Would you like to install it now and restart?`)) {
-        console.log("Downloading and installing update...");
-        await update.downloadAndInstall();
-        console.log("Update installed, relaunching application...");
-        await relaunch();
-      }
-    } else {
-      console.log("No updates found.");
+    if (!update) {
+      showStatus("Application is up to date.");
+      return;
     }
+    showStatus(`Update available: version ${update.version}`);
+    accepted = await ask(`A new version ${update.version} is available. Would you like to install it now and restart?`);
+    if (!accepted) return;
+    showStatus("Downloading and installing...");
+    await update.download();
+    // Windows cannot replace the agent while it runs.
+    await invoke("stop_agent");
+    await update.install();
+    await relaunch();
   } catch (err) {
-    console.error("Failed to check for updates:", err);
+    console.error("Update failed:", err);
+    showStatus(accepted ? `Update failed: ${err}` : "Failed to check for updates.");
+    if (accepted) {
+      alert(`The update could not be installed: ${err}`);
+      await invoke("ping_agent"); // starts it again
+    }
   }
 }
 

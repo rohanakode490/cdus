@@ -1304,18 +1304,6 @@ impl Store {
         Ok(flag)
     }
 
-    pub fn is_current_local_only(&self) -> Result<bool> {
-        let conn = self.events_conn.lock();
-        let local_only: Option<bool> = conn
-            .query_row(
-                "SELECT local_only FROM events ORDER BY id DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(local_only.unwrap_or(false))
-    }
-
     pub fn set_state(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.state_conn.lock();
         conn.execute(

@@ -1,7 +1,7 @@
 // `derive(NetworkBehaviour)` emits a call that can never run. An allow on the struct
 // does not reach the generated impls, so it covers the file.
 #![allow(unreachable_code)]
-use crate::file_transfer::FileTransferManager;
+use crate::file_transfer::{ChannelFileStream, FileTransferManager};
 use crate::store::Store;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -140,6 +140,52 @@ pub enum SwarmCommand {
     Disconnect(PeerId),
 }
 
+/// What it takes to receive files, however they arrive.
+#[derive(Clone)]
+struct IncomingFiles {
+    pool: threadpool::ThreadPool,
+    store: Arc<Store>,
+    tx: Sender<IpcMessage>,
+    transfer_manager: Arc<FileTransferManager>,
+    download_dir: Option<std::path::PathBuf>,
+}
+
+impl IncomingFiles {
+    fn receive(&self, peer: String, stream: ChannelFileStream) {
+        let files = self.clone();
+        self.pool.execute(move || {
+            let download_dir = files.download_dir.unwrap_or_else(|| {
+                directories::UserDirs::new()
+                    .and_then(|dirs| dirs.download_dir().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+                    .join("cdus")
+            });
+            if let Err(e) = std::fs::create_dir_all(&download_dir) {
+                error!(
+                    "Failed to create download directory {:?}: {}",
+                    download_dir, e
+                );
+            }
+            let (p_tx, p_rx) = flume::unbounded();
+            thread::spawn(move || {
+                while let Ok(event) = p_rx.recv() {
+                    let _ = files.tx.send(IpcMessage::FileProgress(event));
+                }
+            });
+            if let Err(e) = crate::file_transfer::handle_incoming_transfer_with_manager(
+                Box::new(stream),
+                files.store,
+                download_dir,
+                p_tx,
+                files.transfer_manager,
+                peer,
+            ) {
+                error!("Incoming file transfer failed: {}", e);
+            }
+        });
+    }
+}
+
 pub struct Libp2pManager {
     peer_id: PeerId,
     keypair: identity::Keypair,
@@ -150,10 +196,8 @@ pub struct Libp2pManager {
     command_tx: Sender<SwarmCommand>,
     pub(crate) command_rx: Receiver<SwarmCommand>,
     store: Arc<Store>,
-    file_pool: threadpool::ThreadPool,
     stream_control: Mutex<Option<libp2p_stream::Control>>,
-    transfer_manager: Arc<FileTransferManager>,
-    download_dir: Option<std::path::PathBuf>,
+    files: IncomingFiles,
     listen_addresses: Arc<Mutex<Vec<libp2p::Multiaddr>>>,
     pub sync_manager: parking_lot::RwLock<Option<Arc<SyncManager>>>,
 }
@@ -229,6 +273,14 @@ impl Libp2pManager {
         let (request_tx, request_rx) = flume::unbounded();
         let (command_tx, command_rx) = flume::unbounded();
 
+        let files = IncomingFiles {
+            pool: threadpool::ThreadPool::new(4),
+            store: Arc::clone(&store),
+            tx: tx.clone(),
+            transfer_manager,
+            download_dir,
+        };
+
         Ok(Self {
             peer_id,
             keypair,
@@ -239,10 +291,8 @@ impl Libp2pManager {
             command_tx,
             command_rx,
             store,
-            file_pool: threadpool::ThreadPool::new(4),
             stream_control: Mutex::new(None),
-            transfer_manager,
-            download_dir,
+            files,
             listen_addresses: Arc::new(Mutex::new(Vec::new())),
             sync_manager: parking_lot::RwLock::new(None),
         })
@@ -267,7 +317,7 @@ impl Libp2pManager {
     }
 
     pub fn get_transfer_manager(&self) -> Arc<FileTransferManager> {
-        Arc::clone(&self.transfer_manager)
+        Arc::clone(&self.files.transfer_manager)
     }
 
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
@@ -285,9 +335,7 @@ impl Libp2pManager {
         let command_rx = self.command_rx.clone();
         let store = Arc::clone(&self.store);
         let peer_id = self.peer_id;
-        let file_pool = self.file_pool.clone();
-        let transfer_manager = Arc::clone(&self.transfer_manager);
-        let download_dir_custom = self.download_dir.clone();
+        let files = self.files.clone();
         let listen_addresses_clone = Arc::clone(&self.listen_addresses);
 
         let (control_tx, control_rx) = flume::bounded(1);
@@ -356,49 +404,11 @@ impl Libp2pManager {
                                     error!("Incoming file stream rejected: Peer {} is not paired or was disconnected", peer);
                                     continue;
                                 }
-                                let store_clone = Arc::clone(&store);
-                                let tx_clone = tx.clone();
-                                let tm_clone = Arc::clone(&transfer_manager);
-                                let peer_str = peer.to_string();
-                                let download_dir_custom_clone = download_dir_custom.clone();
-                                let runtime_handle = runtime_for_pool.handle().clone();
-                                file_pool.execute(move || {
-                                    let wrapped_stream = crate::file_transfer::Libp2pFileStream::new(
-                                        stream,
-                                        &runtime_handle,
-                                    );
-
-                                     let download_dir = if let Some(custom) = download_dir_custom_clone {
-                                         custom
-                                     } else if let Some(user_dirs) = directories::UserDirs::new() {
-                                         user_dirs.download_dir()
-                                             .map(|d| d.join("cdus"))
-                                             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("cdus"))
-                                     } else {
-                                         std::env::current_dir().unwrap_or_default().join("cdus")
-                                     };
-                                     if let Err(e) = std::fs::create_dir_all(&download_dir) {
-                                         error!("Failed to create download directory {:?}: {}", download_dir, e);
-                                     }
-                                    let (p_tx, p_rx) = flume::unbounded();
-                                    let tx_for_progress = tx_clone.clone();
-                                    thread::spawn(move || {
-                                        while let Ok(event) = p_rx.recv() {
-                                            let _ = tx_for_progress.send(cdus_common::IpcMessage::FileProgress(event));
-                                        }
-                                    });
-
-                                    if let Err(e) = crate::file_transfer::handle_incoming_transfer_with_manager(
-                                        Box::new(wrapped_stream),
-                                        store_clone,
-                                        download_dir,
-                                        p_tx,
-                                        tm_clone,
-                                        peer_str,
-                                    ) {
-                                        error!("Incoming file transfer failed: {}", e);
-                                    }
-                                });
+                                let stream = ChannelFileStream::new(
+                                    stream,
+                                    runtime_for_pool.handle(),
+                                );
+                                files.receive(peer.to_string(), stream);
                             }
                         }
                         event = swarm.select_next_some() => {
@@ -537,10 +547,7 @@ impl Libp2pManager {
         }
     }
 
-    pub fn open_file_stream(
-        &self,
-        peer_id: PeerId,
-    ) -> Result<crate::file_transfer::Libp2pFileStream> {
+    pub fn open_file_stream(&self, peer_id: PeerId) -> Result<ChannelFileStream> {
         let sync_manager = self.sync_manager.read().clone();
         if !sync_manager.is_some_and(|s| may_sync(&self.store, &s, &peer_id)) {
             return Err(anyhow::anyhow!(
@@ -558,12 +565,20 @@ impl Libp2pManager {
 
         let stream = self
             .runtime
-            .block_on(async { control.clone().open_stream(peer_id, protocol).await })?;
+            .block_on(async { control.clone().open_stream(peer_id, protocol).await })
+            .map_err(|e| match e {
+                libp2p_stream::OpenStreamError::Io(e) => {
+                    warn!("No direct connection to {}: {}", peer_id, e);
+                    anyhow::anyhow!("The other device cannot be reached right now")
+                }
+                e => e.into(),
+            })?;
 
-        Ok(crate::file_transfer::Libp2pFileStream::new(
-            stream,
-            self.runtime.handle(),
-        ))
+        Ok(ChannelFileStream::new(stream, self.runtime.handle()))
+    }
+
+    pub(crate) fn receive_file(&self, peer: String, stream: ChannelFileStream) {
+        self.files.receive(peer, stream);
     }
 
     pub fn disconnect_peer(&self, peer_id: PeerId) {
