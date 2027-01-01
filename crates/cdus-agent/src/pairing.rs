@@ -1,6 +1,6 @@
 use crate::store::{PeerTrust, Store};
 use anyhow::Result;
-use cdus_common::{IpcMessage, SyncMessage, TransportType};
+use cdus_common::{FileMessage, IpcMessage, SyncMessage, TransportType};
 use flume::{Receiver, Sender};
 use parking_lot::Mutex;
 use snow::{params::NoiseParams, Builder, HandshakeState, TransportState};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 use tungstenite::{accept, client, Message, WebSocket};
 
+use crate::file_transfer::RelayFiles;
 use crate::libp2p_manager::Libp2pManager;
 use crate::relay::RelayManager;
 use libp2p::{Multiaddr, PeerId};
@@ -105,6 +106,8 @@ impl ActivePairingState {
 pub struct SyncManager {
     peers: Mutex<HashMap<String, (Sender<SyncMessage>, TransportType)>>,
     libp2p: Mutex<Option<Libp2pLink>>,
+    /// For sending files to devices that have a relay session.
+    relay_files: Mutex<HashMap<String, Arc<RelayFiles>>>,
     /// Devices that the user disconnected. Nothing goes to or comes from them until
     /// this user connects them again.
     manually_disconnected: Arc<Mutex<HashSet<String>>>,
@@ -154,6 +157,7 @@ impl SyncManager {
         Self {
             peers: Mutex::new(HashMap::new()),
             libp2p: Mutex::new(None),
+            relay_files: Mutex::default(),
             manually_disconnected: Arc::default(),
         }
     }
@@ -264,6 +268,15 @@ impl SyncManager {
     pub(crate) fn libp2p_connected(&self, peer: &PeerId) -> bool {
         let link = self.libp2p.lock();
         link.as_ref().is_some_and(|l| l.connected.contains(peer))
+    }
+
+    pub(crate) fn reaches_directly(&self, peer: &PeerId) -> bool {
+        let link = self.libp2p.lock();
+        link.as_ref().is_some_and(|l| l.reaches(peer))
+    }
+
+    pub(crate) fn relay_files(&self, node_id: &str) -> Option<Arc<RelayFiles>> {
+        self.relay_files.lock().get(node_id).cloned()
     }
 
     /// Every paired peer that `send_to_peer` can reach now.
@@ -1219,6 +1232,7 @@ impl PairingManager {
             });
         }
 
+        let (files, files_out) = RelayFiles::new();
         let link = RelayLink {
             relay: Arc::clone(&self.relay_manager),
             node_id: source_uuid.clone(),
@@ -1227,6 +1241,10 @@ impl PairingManager {
             waiting: VecDeque::new(),
             unconfirmed: 0,
             incoming: Vec::new(),
+            files,
+            files_out,
+            waiting_file: VecDeque::new(),
+            incoming_file: Vec::new(),
         };
         let sessions = Arc::clone(&self.relay_sessions);
         let sync_manager = Arc::clone(&self.sync_manager);
@@ -1959,6 +1977,24 @@ const RELAY_WINDOW: usize = 16;
 /// Marks the first and the last part of a message.
 const FIRST: u8 = 1;
 const LAST: u8 = 2;
+/// Marks the parts of a `FileMessage`. They may come between those of a `SyncMessage`.
+const FILE: u8 = 4;
+
+/// Cuts a message into parts for the relay.
+fn relay_parts(kind: u8, data: &[u8]) -> VecDeque<Vec<u8>> {
+    let count = data.len().div_ceil(RELAY_CHUNK);
+    let parts = data.chunks(RELAY_CHUNK).enumerate().map(|(i, chunk)| {
+        let first = if i == 0 { FIRST } else { 0 };
+        let last = if i + 1 == count { LAST } else { 0 };
+        [&[kind | first | last], chunk].concat()
+    });
+    parts.collect()
+}
+
+enum Received {
+    Sync(SyncMessage),
+    File(FileMessage),
+}
 
 /// An encrypted session through the relay's web connection, which keeps the order.
 /// A lost frame cannot be repaired: the peers then connect again.
@@ -1972,6 +2008,11 @@ struct RelayLink {
     unconfirmed: usize,
     /// The parts so far of the message that is arriving.
     incoming: Vec<u8>,
+    files: Arc<RelayFiles>,
+    /// Files only use what the other messages leave free.
+    files_out: Receiver<FileMessage>,
+    waiting_file: VecDeque<Vec<u8>>,
+    incoming_file: Vec<u8>,
 }
 
 impl RelayLink {
@@ -1981,19 +2022,30 @@ impl RelayLink {
             warn!("Skipping message of {} bytes: too large", data.len());
             return Ok(());
         }
-        let parts = data.len().div_ceil(RELAY_CHUNK);
-        for (i, chunk) in data.chunks(RELAY_CHUNK).enumerate() {
-            let first = if i == 0 { FIRST } else { 0 };
-            let last = if i + 1 == parts { LAST } else { 0 };
-            self.waiting.push_back([&[first | last], chunk].concat());
-        }
+        self.waiting.append(&mut relay_parts(0, &data));
         Ok(())
+    }
+
+    fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty() || !self.waiting_file.is_empty() || !self.files_out.is_empty()
+    }
+
+    fn next_part(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Some(part) = self.waiting.pop_front() {
+            return Ok(Some(part));
+        }
+        if self.waiting_file.is_empty() {
+            if let Ok(msg) = self.files_out.try_recv() {
+                self.waiting_file = relay_parts(FILE, &msg.to_vec()?);
+            }
+        }
+        Ok(self.waiting_file.pop_front())
     }
 
     /// Sends as much as the peer can take now.
     fn send_waiting(&mut self) -> Result<()> {
         while self.unconfirmed < RELAY_WINDOW {
-            let Some(part) = self.waiting.pop_front() else {
+            let Some(part) = self.next_part()? else {
                 break;
             };
             self.send(&part)?;
@@ -2021,7 +2073,7 @@ impl RelayLink {
     }
 
     /// The message that this frame completes, if any.
-    fn receive(&mut self, frame: &[u8]) -> Result<Option<SyncMessage>> {
+    fn receive(&mut self, frame: &[u8]) -> Result<Option<Received>> {
         let mut part = vec![0u8; frame.len()];
         let n = self.transport.read_message(frame, &mut part)?;
         // An empty frame confirms one of ours.
@@ -2030,17 +2082,28 @@ impl RelayLink {
             return Ok(None);
         };
         self.send(&[])?;
+        let is_file = flags & FILE != 0;
+        let incoming = if is_file {
+            &mut self.incoming_file
+        } else {
+            &mut self.incoming
+        };
         if flags & FIRST != 0 {
-            self.incoming.clear();
+            incoming.clear();
         }
-        if self.incoming.len() + chunk.len() > MAX_SYNC_MESSAGE {
+        if incoming.len() + chunk.len() > MAX_SYNC_MESSAGE {
             return Err(anyhow::anyhow!("Message is too large"));
         }
-        self.incoming.extend_from_slice(chunk);
+        incoming.extend_from_slice(chunk);
         if flags & LAST == 0 {
             return Ok(None);
         }
-        Ok(SyncMessage::from_slice(&std::mem::take(&mut self.incoming)).ok())
+        let data = std::mem::take(incoming);
+        Ok(if is_file {
+            FileMessage::from_slice(&data).ok().map(Received::File)
+        } else {
+            SyncMessage::from_slice(&data).ok().map(Received::Sync)
+        })
     }
 }
 
@@ -2060,6 +2123,9 @@ fn run_relay_session(
     }
     let (tx, rx) = flume::unbounded::<SyncMessage>();
     sync_manager.add_peer(node_id.clone(), tx.clone(), TransportType::Relay);
+    let files = Arc::clone(&link.files);
+    let all_files = &sync_manager.relay_files;
+    all_files.lock().insert(node_id.clone(), Arc::clone(&files));
     let res = relay_sync_loop(
         link,
         frames,
@@ -2070,6 +2136,17 @@ fn run_relay_session(
         &libp2p_manager,
         &sync_manager,
     );
+    files.close();
+    {
+        // A newer session has put its own there.
+        let mut all_files = all_files.lock();
+        if all_files
+            .get(&node_id)
+            .is_some_and(|f| Arc::ptr_eq(f, &files))
+        {
+            all_files.remove(&node_id);
+        }
+    }
     sync_manager.end_session(node_id, &ipc_tx);
     res
 }
@@ -2127,7 +2204,7 @@ fn relay_sync_loop(
                 link.queue(&SyncMessage::Ping)?;
             }
         }
-        if !link.waiting.is_empty() {
+        if link.has_waiting() {
             if !matches!(store.is_device_paired(&node_id), Ok(true)) {
                 info!("Peer {} is no longer paired, closing session", label);
                 return Ok(());
@@ -2145,6 +2222,16 @@ fn relay_sync_loop(
                     info!("Peer {} is no longer paired, closing session", label);
                     return Ok(());
                 }
+                let msg = match msg {
+                    Received::Sync(msg) => msg,
+                    Received::File(msg) => {
+                        if let Some(stream) = link.files.deliver(msg) {
+                            info!("Incoming file from {} over the relay", label);
+                            libp2p_manager.receive_file(node_id.clone(), stream);
+                        }
+                        continue;
+                    }
+                };
                 let closing = ends_session(&msg, &node_id);
                 match msg {
                     _ if sync_manager.is_manually_disconnected(&node_id) => {}

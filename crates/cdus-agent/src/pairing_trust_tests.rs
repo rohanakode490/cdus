@@ -1,6 +1,6 @@
 //! Each test plays an attacker who knows a paired device's ID (it is public:
 //! mDNS advertises it) but does not hold that device's private key.
-use crate::file_transfer::FileTransferManager;
+use crate::file_transfer::{handle_outgoing_transfer, FileTransferManager, MAX_RELAY_FILE};
 use crate::libp2p_manager::Libp2pManager;
 use crate::pairing::{
     ActivePairingState, HandshakeIntent, HandshakePayload, PairingManager, RelaySignal, SyncManager,
@@ -8,7 +8,7 @@ use crate::pairing::{
 use crate::relay::{RelayManager, SignalMessage};
 use crate::store::Store;
 use base64::{engine::general_purpose, Engine as _};
-use cdus_common::{IpcMessage, SyncMessage};
+use cdus_common::{IpcMessage, ProgressEvent, SyncMessage};
 use parking_lot::Mutex;
 use snow::{Builder, HandshakeState};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,7 +26,9 @@ struct Node {
     pairing: Arc<Mutex<Option<ActivePairingState>>>,
     relay_out: flume::Receiver<SignalMessage>,
     ipc: flume::Receiver<IpcMessage>,
-    _dir: TempDir,
+    lm: Arc<Libp2pManager>,
+    progress: flume::Receiver<ProgressEvent>,
+    dir: TempDir,
 }
 
 /// `claimed_id` makes the node lie about its ID while using its own key.
@@ -37,11 +39,16 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
     let id = claimed_id.map(str::to_string).unwrap_or(real_id);
     let (tx, ipc) = flume::unbounded();
     let (relay, relay_out) = RelayManager::new(id.clone(), "http://localhost".into(), tx.clone());
-    let ftm = Arc::new(FileTransferManager::new(
+    let (progress_tx, progress) = flume::unbounded();
+    let ftm = Arc::new(FileTransferManager::new(Arc::clone(&store), progress_tx));
+    let lm = Libp2pManager::new_with_download_dir(
+        vec![0u8; 32],
+        tx.clone(),
         Arc::clone(&store),
-        flume::unbounded().0,
-    ));
-    let lm = Libp2pManager::new(vec![0u8; 32], tx.clone(), Arc::clone(&store), ftm).unwrap();
+        ftm,
+        Some(dir.path().join("received")),
+    );
+    let lm = Arc::new(lm.unwrap());
     let pairing = Arc::new(Mutex::new(None));
     let sync = Arc::new(SyncManager::new());
     let pm = Arc::new(PairingManager::new(
@@ -53,7 +60,7 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
         Arc::clone(&pairing),
         Arc::clone(&sync),
         Arc::new(relay),
-        Arc::new(lm),
+        Arc::clone(&lm),
     ));
     Node {
         pm,
@@ -64,7 +71,9 @@ fn node(port: u16, claimed_id: Option<&str>) -> Node {
         pairing,
         relay_out,
         ipc,
-        _dir: dir,
+        lm,
+        progress,
+        dir,
     }
 }
 
@@ -1278,4 +1287,156 @@ fn asking_right_after_answering_does_not_stop_the_connection() {
         relay_between(&a, &b);
         eventually("session", || session(&a, &b));
     }
+}
+
+/// Two devices that only the relay connects.
+fn relayed(port: u16) -> (Node, Node) {
+    let (a, b) = (node(port, None), node(port + 1, None));
+    pair(&a, &b);
+    pair(&b, &a);
+    relay_between(&a, &b);
+    a.pm.reconnect_known_device(b.id.clone());
+    eventually("session", || session(&a, &b));
+    (a, b)
+}
+
+fn some_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i / 7 % 251) as u8).collect()
+}
+
+/// Records a file of `from` that `send` can send.
+fn add_file(from: &Node, to: &Node, name: &str, content: &[u8]) -> String {
+    let path = from.dir.path().join(name);
+    std::fs::write(&path, content).unwrap();
+    let hash = blake3::hash(content).to_hex().to_string();
+    let (path, size) = (path.to_string_lossy(), content.len() as u64);
+    from.store
+        .create_transfer(name, "outgoing", &to.id, &path, name, size, 262144, &hash)
+        .unwrap();
+    name.to_string()
+}
+
+fn send_file(from: &Node, to: &Node, id: &str) {
+    let size = from.store.get_transfer(id).unwrap().unwrap().total_bytes as u64;
+    let stream = || crate::open_file_stream(&from.lm, &from.sync, &to.id, id, size);
+    assert!(stream().is_ok());
+    let (lm, sync, peer) = (from.lm.clone(), from.sync.clone(), to.id.clone());
+    let (store, id) = (from.store.clone(), id.to_string());
+    thread::spawn(move || {
+        let stream = crate::open_file_stream(&lm, &sync, &peer, &id, size).unwrap();
+        handle_outgoing_transfer(stream, store, id, lm.get_transfer_manager())
+    });
+}
+
+fn accept_file(n: &Node) {
+    loop {
+        let event = n.progress.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let ProgressEvent::IncomingRequest { transfer_id, .. } = event {
+            let files = n.lm.get_transfer_manager();
+            return files.handle_decision(&transfer_id, true);
+        }
+    }
+}
+
+fn file_status(n: &Node, id: &str) -> String {
+    n.store.get_transfer(id).unwrap().unwrap().status
+}
+
+#[test]
+fn files_cross_the_relay_both_ways_and_let_the_clipboard_pass() {
+    let (a, b) = relayed(6301);
+    let content = some_bytes(9_000_001);
+    let there = add_file(&a, &b, "there.bin", &content);
+    let back = add_file(&b, &a, "back.bin", &content[..700_000]);
+    send_file(&a, &b, &there);
+    send_file(&b, &a, &back);
+    accept_file(&a);
+    accept_file(&b);
+    eventually("start", || {
+        b.store
+            .get_transfer(&there)
+            .unwrap()
+            .is_some_and(|t| t.bytes_confirmed > 0)
+    });
+    assert!(a.sync.send_to_peer(&b.id, clip("quick".into())));
+    assert_eq!(clips(&b, 1), ["quick"]);
+    assert_eq!(
+        file_status(&b, &there),
+        "in_progress",
+        "came after the file"
+    );
+
+    eventually("files", || {
+        [&a, &b].iter().all(|n| {
+            [&there, &back]
+                .iter()
+                .all(|id| file_status(n, id) == "complete")
+        })
+    });
+    let received = |n: &Node, name: &str| std::fs::read(n.dir.path().join("received").join(name));
+    assert!(received(&b, "there.bin").unwrap() == content);
+    assert!(received(&a, "back.bin").unwrap() == content[..700_000]);
+}
+
+#[test]
+fn a_file_continues_after_the_relay_session_was_lost() {
+    let (a, b) = relayed(6303);
+    let content = some_bytes(20_000_000);
+    let id = add_file(&a, &b, "big.bin", &content);
+    send_file(&a, &b, &id);
+    accept_file(&b);
+    let confirmed = || b.store.get_transfer(&id).unwrap().unwrap().bytes_confirmed;
+    eventually("part of the file", || confirmed() > 1_000_000);
+    a.pm.disconnect_device(&b.id);
+    eventually("pause", || {
+        file_status(&a, &id) == "paused" && file_status(&b, &id) == "paused"
+    });
+    let before = confirmed();
+    assert!(before < content.len() as i64, "was already complete");
+
+    a.sync.clear_manual_disconnect(&b.id);
+    a.pm.reconnect_known_device(b.id.clone());
+    eventually("second session", || session(&a, &b));
+    send_file(&a, &b, &id);
+    accept_file(&b);
+    eventually("rest", || file_status(&a, &id) == "complete");
+    let received = b.dir.path().join("received/big.bin");
+    assert!(std::fs::read(received).unwrap() == content);
+}
+
+#[test]
+fn cancelling_a_file_on_the_relay_stops_both_sides() {
+    let (a, b) = relayed(6305);
+    for canceller in [&a, &b] {
+        let name = format!("{}.bin", &canceller.id[..20]);
+        let id = add_file(&a, &b, &name, &some_bytes(60_000_000));
+        send_file(&a, &b, &id);
+        accept_file(&b);
+        eventually("start", || file_status(&b, &id) == "in_progress");
+        canceller.lm.get_transfer_manager().cancel_transfer(&id);
+        eventually("stop", || {
+            file_status(&a, &id) == "paused" && file_status(&b, &id) == "paused"
+        });
+    }
+    assert!(session(&a, &b));
+}
+
+#[test]
+fn a_transfer_that_ended_without_a_word_stops_the_other_side() {
+    let (a, b) = relayed(6307);
+    let id = add_file(&a, &b, "gone.bin", &some_bytes(60_000_000));
+    send_file(&a, &b, &id);
+    accept_file(&b);
+    eventually("start", || file_status(&b, &id) == "in_progress");
+    b.lm.get_transfer_manager().simulate_crash(&id);
+    eventually("stop", || file_status(&a, &id) == "paused");
+}
+
+#[test]
+fn files_over_the_limit_are_not_sent_through_the_relay() {
+    let (a, b) = relayed(6309);
+    let open = |size| crate::open_file_stream(&a.lm, &a.sync, &b.id, "id", size);
+    assert!(open(MAX_RELAY_FILE).is_ok());
+    let error = open(MAX_RELAY_FILE + 1).err().unwrap().to_string();
+    assert!(error.contains("100 MB"), "{error}");
 }

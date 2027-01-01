@@ -654,5 +654,5 @@ fn a_file_for_a_device_out_of_reach_says_what_to_do() {
         .unwrap();
     let error = || a.lm.open_file_stream(away).err().unwrap().to_string();
     eventually("stream control", || !error().contains("not initialized"));
-    assert!(error().contains("same Wi-Fi"), "{}", error());
+    assert!(error().contains("cannot be reached"), "{}", error());
 }

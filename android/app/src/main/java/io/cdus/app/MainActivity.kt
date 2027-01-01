@@ -20,6 +20,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +41,7 @@ import io.cdus.app.data.TransferStatus
 import io.cdus.app.ui.components.DevicePickerDialog
 import io.cdus.app.ui.components.IncomingTransferDialog
 import io.cdus.app.ui.components.SearchBottomSheet
+import io.cdus.app.ui.components.UpdateDialog
 import io.cdus.app.ui.navigation.Screen
 import io.cdus.app.ui.navigation.navItems
 import io.cdus.app.ui.screens.AuditScreen
@@ -52,8 +54,10 @@ import io.cdus.app.ui.screens.NotesScreen
 import io.cdus.app.ui.theme.CdusandroidTheme
 import io.cdus.app.utils.FileUtils
 import io.cdus.app.utils.Logger
+import io.cdus.app.utils.Updater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private var sharedFilePath by mutableStateOf<String?>(null)
@@ -193,6 +197,20 @@ fun MainScreen(sharedFilePath: String?, onFileSent: () -> Unit) {
             onDismiss = onFileSent
         )
     }
+
+    LaunchedEffect(Unit) {
+        val today = System.currentTimeMillis() / 86_400_000
+        if (BuildConfig.DEBUG || sharedPref.getLong("update_check_day", 0) == today) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            try {
+                Updater.check()
+                sharedPref.edit().putLong("update_check_day", today).apply()
+            } catch (e: Exception) {
+                Logger.w("Could not check for updates: ${e.message}")
+            }
+        }
+    }
+    Updater.available?.let { UpdateDialog(it) }
 
     val incomingTransfer = FileTransferManager.transfers.values.firstOrNull { it.status == TransferStatus.INCOMING }
     if (incomingTransfer != null) {

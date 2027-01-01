@@ -135,6 +135,12 @@ describe("Frontend UI Contracts & Template Integrity", () => {
       expect(mainTsContent).toContain('addAuditLog("system"');
     });
 
+    it("waits for the answer to every question", () => {
+      // The dialog plugin's window.confirm returns a promise, which counts as "yes".
+      expect(mainTsContent).not.toMatch(/\bconfirm\(/);
+      expect(mainTsContent).not.toMatch(/(?<!await )\bask\(/);
+    });
+
     it("verifies danger-btn CSS rules for visual affordance", () => {
       expect(stylesContent).toContain(".danger-btn {");
       expect(stylesContent).toContain("cursor: pointer;");

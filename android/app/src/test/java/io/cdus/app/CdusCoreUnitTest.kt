@@ -4,8 +4,11 @@ import io.cdus.app.data.DeviceManager
 import io.cdus.app.data.FileTransferInfo
 import io.cdus.app.data.FileTransferManager
 import io.cdus.app.data.TransferStatus
+import io.cdus.app.utils.Updater
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CdusCoreUnitTest {
@@ -51,5 +54,15 @@ class CdusCoreUnitTest {
 
         FileTransferManager.markError(transferId, "Peer disconnected", paused = true)
         assertEquals(TransferStatus.PAUSED, FileTransferManager.transfers[transferId]?.status)
+    }
+
+    @Test
+    fun onlyAHigherVersionIsAnUpdate() {
+        for ((new, old) in listOf("v0.2.2" to "0.2.1", "v0.10.0" to "0.9.9", "v1.0" to "0.9.9")) {
+            assertTrue("$new after $old", Updater.isNewer(new, old))
+            assertFalse("$old after $new", Updater.isNewer(old, new))
+        }
+        assertFalse(Updater.isNewer("v0.2.2", "0.2.2"))
+        assertFalse(Updater.isNewer("nightly", "0.2.2"))
     }
 }
